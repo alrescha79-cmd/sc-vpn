@@ -1,12 +1,7 @@
 #!/bin/bash
-# SC-VPN WARP (Cloudflare) - memakai klien resmi Cloudflare (warp-cli).
-# Repository resmi: https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/
-# (APT: pkg.cloudflareclient.com, paket cloudflare-mesh, fallback cloudflare-warp).
-# SELURUH trafik keluar server (server sendiri + client VPN) keluar lewat WARP.
-# Hanya balasan untuk koneksi yang MASUK (SSH, Xray, OpenVPN, panel) yang tetap
-# lewat IP VPS, karena kalau tidak, layanan tidak bisa diakses dari luar.
-# Subcommand: install | on | off | confirm | reconnect | status | doctor | info
-#             proto | guard | deadman | reset | menu | uninstall | help
+# SC-VPN WARP (Cloudflare) - routing trafik client VPN melalui Cloudflare WARP
+# Menggunakan WireGuard (wgcf) + policy routing. Fail-open saat tunnel tidak sehat.
+# Subcommand: install | on | off | reconnect | status | menu | info | route-up | route-down | watchdog | uninstall
 
 green="\e[38;5;82m"
 red="\e[38;5;196m"
@@ -18,53 +13,31 @@ purple="\e[38;5;141m"
 gray="\e[38;5;245m"
 white="\e[1;37m"
 
+WG_DIR="/etc/wireguard"
+WG_CONF="$WG_DIR/warp.conf"
+WG_PROFILE="$WG_DIR/wgcf-profile.conf"
+WG_ACCOUNT="$WG_DIR/wgcf-account.toml"
+ENDPOINT_FILE="$WG_DIR/warp.endpoint"
+ENABLED_FLAG="$WG_DIR/sc-vpn-warp.enabled"
+PROBE_FLAG="/run/sc-vpn-warp.probe"
+
+WGCF="/usr/local/bin/wgcf"
+WGCF_FALLBACK_VERSION="2.3.1"
 SELF="/usr/bin/warp"
-SVC="warp-svc"
-SVC_UNIT="warp-svc.service"
-
-STATE_DIR="/etc/sc-vpn-warp"
-ENABLED_FILE="$STATE_DIR/enabled"
-CONFIRMED_FILE="$STATE_DIR/confirmed"
-BACKOFF_FILE="$STATE_DIR/backoff"
-STRIKE_FILE="$STATE_DIR/strikes"
-TICK_FILE="$STATE_DIR/tick"
-HEALTH_FILE="$STATE_DIR/health"
-UP_FILE="$STATE_DIR/up"
-DNS_BACKUP="$STATE_DIR/resolv.conf.bak"
-WARP_LOG="/var/log/sc-vpn-warp.log"
-
 UNIT_DIR="/etc/systemd/system"
-GUARD_SERVICE="$UNIT_DIR/warp-guard.service"
-GUARD_TIMER="$UNIT_DIR/warp-guard.timer"
-DEADMAN_UNIT="scvpn-warp-deadman"
-DEADMAN_TIMEOUT=180
+WATCHDOG_SERVICE="$UNIT_DIR/warp-watchdog.service"
+WATCHDOG_TIMER="$UNIT_DIR/warp-watchdog.timer"
+WG_OVERRIDE_DIR="$UNIT_DIR/wg-quick@warp.service.d"
+WG_OVERRIDE_FILE="$WG_OVERRIDE_DIR/override.conf"
 
-# Guard berjalan tiap 5 detik supaya lubang nftables selalu cepat dipasang
-# kembali. Probe kesehatan (curl ke Cloudflare) hanya tiap 6 putaran (30 detik)
-# agar tidak membebani server.
-GUARD_TICK=5
-GUARD_PROBE_EVERY=6
+WARP_TABLE="51820"
+WARP_MARK="0x1"
+RULE_PREF_BASE="5280"
+WARP_IFACE="warp"
 
-# Cloudflare memakai fwmark 0x100cf untuk trafik yang TIDAK boleh masuk tunnel
-# (dipakai daemon-nya sendiri). Kita pakai mark yang sama untuk balasan koneksi
-# masuk, jadi tetap aman walau urutan ip rule milik warp-cli berubah.
-REPLY_MARK="0x100cf"
-REPLY_PREF="10"
-LOCAL_PREF="11"
-WARP_IFACE_FALLBACK="CloudflareWARP"
-WARP_TABLE_FALLBACK="65743"
-
-# Subnet client OpenVPN (lihat setup.sh: server 10.8.0.0 & 20.8.0.0)
-OPENVPN_NETS="10.8.0.0/24 20.8.0.0/24"
-
-REPO_KEYRING="/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
-REPO_LIST="/etc/apt/sources.list.d/cloudflare-client.list"
-
-log() {
-    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$WARP_LOG" 2>/dev/null || true
-    if [ -f "$WARP_LOG" ] && [ "$(stat -c %s "$WARP_LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then
-        tail -n 500 "$WARP_LOG" >"$WARP_LOG.tmp" 2>/dev/null && mv -f "$WARP_LOG.tmp" "$WARP_LOG" 2>/dev/null || true
-    fi
+XRAY_UID=""
+load_ids() {
+    XRAY_UID=$(id -u www-data 2>/dev/null || true)
 }
 
 require_root() {
@@ -74,691 +47,840 @@ require_root() {
     fi
 }
 
-have() { command -v "$1" >/dev/null 2>&1; }
-
 is_installed() {
-    have warp-cli && have warp-svc
+    [ -s "$WG_CONF" ]
 }
 
-is_registered() {
-    warp-cli --accept-tos registration show 2>/dev/null | grep -qiE 'account type|device id'
+is_enabled() {
+    [ -f "$ENABLED_FLAG" ]
 }
 
-is_enabled() { [ -f "$ENABLED_FILE" ]; }
-
-is_confirmed() { [ -f "$CONFIRMED_FILE" ]; }
-
-mark_enabled() {
-    mkdir -p "$STATE_DIR"
-    chmod 700 "$STATE_DIR" 2>/dev/null || true
-    : >"$ENABLED_FILE"
-}
-
-mark_disabled() {
-    rm -f "$ENABLED_FILE" "$CONFIRMED_FILE" "$STRIKE_FILE" "$UP_FILE" "$BACKOFF_FILE" "$HEALTH_FILE" "$TICK_FILE"
-}
-
-warp_iface() {
-    local n
-    n=$(ip -o link show 2>/dev/null | awk -F': ' 'tolower($2) ~ /cloudflarewarp/ {print $2; exit}')
-    [ -n "$n" ] || n="$WARP_IFACE_FALLBACK"
-    printf '%s\n' "$n"
-}
-
-default_iface() {
-    ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
-}
-
-warp_status_raw() {
-    warp-cli --accept-tos status 2>/dev/null | tr -d '\r' | tail -n 4
-}
-
-is_connected() {
-    local s
-    s=$(warp_status_raw)
-    [ -n "$s" ] || return 1
-    printf '%s' "$s" | grep -qi 'disconnected' && return 1
-    printf '%s' "$s" | grep -qi 'connecting' && return 1
-    printf '%s' "$s" | grep -qi 'connected' && return 0
-    return 1
-}
-
-status_line() {
-    local s
-    s=$(warp_status_raw | grep -iE 'connected|disconnected|connecting' | head -1)
-    [ -n "$s" ] || s="tidak diketahui"
-    printf '%s\n' "$s"
-}
-
-svc_active() { systemctl is-active --quiet "$SVC_UNIT" 2>/dev/null; }
-
-wait_daemon() {
-    local i
-    for i in $(seq 1 20); do
-        warp-cli --accept-tos status >/dev/null 2>&1 && return 0
-        sleep 1
-    done
-    return 1
-}
-
-wait_connected() {
-    local i
-    for i in $(seq 1 30); do
-        is_connected && return 0
-        sleep 1
-    done
-    return 1
-}
-
-# Hasil probe: "on" (lewat WARP), "off" (masih lewat IP VPS), "fail" (tidak ada balasan)
-probe_state() {
-    local out
-    out=$(curl -4 -fsS --connect-timeout 4 --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || { echo fail; return; }
-    local w
-    w=$(printf '%s\n' "$out" | awk -F= '$1=="warp"{print $2; exit}')
-    [ -n "$w" ] || w="fail"
-    printf '%s\n' "$w"
-}
-
-warp_egress_ip() {
-    curl -4 -fsS --connect-timeout 4 --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null \
-        | awk -F= '$1=="ip"{print $2; exit}'
-}
-
-# Hasil probe terakhir yang disimpan guard (agar menu tidak perlu menunggu curl).
-health_cached() {
-    local v
-    v=$(cat "$HEALTH_FILE" 2>/dev/null)
-    [ -n "$v" ] || v="?"
-    printf '%s\n' "$v"
-}
-
-# Ambil satu nilai dari `warp-cli settings list` berdasarkan labelnya.
-# Label bisa berawalan karakter aneh, jadi dibersihkan dulu.
-setting_get() {
-    warp-cli --accept-tos settings list 2>/dev/null | tr -d '\r' | awk -F': *' -v key="$1" '
-        {
-            lbl = tolower($1)
-            sub(/^[^a-z]+/, "", lbl)
-            sub(/[ \t]+$/, "", lbl)
-        }
-        lbl == key { print $2; exit }'
-}
-
-# IP publik VPS dibaca dari interface (bukan curl), karena seluruh trafik keluar
-# lewat WARP saat aktif sehingga layanan cek-IP akan menampilkan IP Cloudflare.
-direct_ip() {
-    local iface
-    iface=$(default_iface)
-    [ -n "$iface" ] || { echo "-"; return; }
-    ip -4 -o addr show dev "$iface" scope global 2>/dev/null \
-        | awk '{split($4, a, "/"); print a[1]; exit}' | sed 's/^$/-/'
-}
-
-# ---------- Aturan routing & firewall ----------
-# Balasan (OUTPUT, arah REPLY) tidak boleh masuk tunnel, kalau tidak paket balik
-# untuk SSH/Xray/OpenVPN akan keluar dari IP Cloudflare dan koneksi mati.
-#
-# Penanda memakai DUA jalur supaya tidak gagal diam-diam di kernel yang tidak
-# mendukung salah satunya:
-#   1) --ctdir REPLY  : paket balasan dari koneksi yang sudah ada
-#   2) --state RELATED,ESTABLISHED : koneksi mapan (fallback bila ctdir gagal)
-# Keduanya diberi mark yang sama dengan mark bypass milik daemon (0x100cf),
-# lalu ip rule pref 10 mengembalikannya ke tabel main (keluar via IP VPS).
-STATE_MARK_RULE="-m state --state RELATED,ESTABLISHED"
-CTDIR_MARK_RULE="-m conntrack --ctdir REPLY"
-
-reply_mark_present() {
-    iptables -t mangle -S OUTPUT 2>/dev/null | grep -q "$REPLY_MARK"
-}
-
-apply_reply_routing() {
-    local iface net
-    iface=$(warp_iface)
-
-    if have iptables; then
-        iptables -t mangle -C OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-            iptables -t mangle -A OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
-        if ! reply_mark_present; then
-            iptables -t mangle -C OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-                iptables -t mangle -A OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
-        fi
-    fi
-    ip -4 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || \
-        ip -4 rule add pref "$REPLY_PREF" fwmark "$REPLY_MARK" lookup main 2>/dev/null || true
-
-    # Trafik menuju client OpenVPN tetap lewat tabel main (tun0), bukan WARP.
-    for net in $OPENVPN_NETS; do
-        ip -4 rule show 2>/dev/null | grep -q "to $net lookup main" || \
-            ip -4 rule add pref "$LOCAL_PREF" to "$net" lookup main 2>/dev/null || true
-    done
-
-    # IPv6 hanya bila server memang punya default IPv6.
-    if have ip6tables && ip -6 route show default 2>/dev/null | grep -q .; then
-        ip6tables -t mangle -C OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-            ip6tables -t mangle -A OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
-        ip6tables -t mangle -S OUTPUT 2>/dev/null | grep -q "$REPLY_MARK" || \
-            { ip6tables -t mangle -C OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-              ip6tables -t mangle -A OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true; }
-        ip -6 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || \
-            ip -6 rule add pref "$REPLY_PREF" fwmark "$REPLY_MARK" lookup main 2>/dev/null || true
-    fi
-
-    # Trafik forward dari client VPN keluar dengan IP tunnel WARP.
-    if have iptables && [ -n "$iface" ]; then
-        iptables -t nat -C POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null || \
-            iptables -t nat -A POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null || true
-
-        # MSS TCP harus dipotong ke MTU tunnel (1280) supaya tidak menggantung.
-        iptables -t mangle -C FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN \
-            -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
-            iptables -t mangle -A FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN \
-            -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-    fi
-}
-
-remove_reply_routing() {
-    local iface net
-    iface=$(warp_iface)
-    if have iptables; then
-        while iptables -t mangle -D OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
-        while iptables -t mangle -D OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
-        while iptables -t nat -D POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null; do :; done
-        while iptables -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-    fi
-    while ip -4 rule del pref "$REPLY_PREF" 2>/dev/null; do :; done
-    for net in $OPENVPN_NETS; do
-        while ip -4 rule del pref "$LOCAL_PREF" to "$net" 2>/dev/null; do :; done
-    done
-    if have ip6tables; then
-        while ip6tables -t mangle -D OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
-        while ip6tables -t mangle -D OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
-    fi
-    while ip -6 rule del pref "$REPLY_PREF" 2>/dev/null; do :; done
-}
-
-# warp-cli memasang nftables `cloudflare-warp` dengan policy DROP pada input &
-# output, hanya mengizinkan endpoint Cloudflare dan jaringan privat. Di server
-# itu berarti SSH/Xray/OpenVPN dari IP publik ikut diblokir. Lubang ini harus
-# dipasang ulang setiap kali daemon menulis ulang tabelnya (timer guard).
-apply_nft_holes() {
-    have nft || return 1
-    nft list table inet cloudflare-warp >/dev/null 2>&1 || return 1
-    local iface
-    iface=$(warp_iface)
-
-    if ! nft list chain inet cloudflare-warp input 2>/dev/null | grep -q 'scvpn-inbound'; then
-        nft insert rule inet cloudflare-warp input iifname != "$iface" accept comment "scvpn-inbound" 2>/dev/null || \
-            nft insert rule inet cloudflare-warp input iifname != "$iface" accept 2>/dev/null || true
-    fi
-    if ! nft list chain inet cloudflare-warp output 2>/dev/null | grep -q 'scvpn-reply'; then
-        nft insert rule inet cloudflare-warp output meta mark "$REPLY_MARK" accept comment "scvpn-reply" 2>/dev/null || \
-            nft insert rule inet cloudflare-warp output meta mark "$REPLY_MARK" accept 2>/dev/null || true
-    fi
+# ---------- Deteksi dukungan cgroup match ----------
+# Aturan cgroupv2 dikelola lewat tabel nftables sendiri agar rule lama yang
+# menunjuk cgroup id basi bisa dibuang total saat service VPN restart.
+cgroup_supported() {
+    command -v nft >/dev/null 2>&1 || return 1
+    [ -f /sys/fs/cgroup/cgroup.controllers ] || return 1
     return 0
 }
 
-remove_nft_holes() {
-    have nft || return 0
-    nft list table inet cloudflare-warp >/dev/null 2>&1 || return 0
-    local h
-    while h=$(nft -a list chain inet cloudflare-warp input 2>/dev/null | awk '/scvpn-inbound/{for (i = 1; i <= NF; i++) if ($i == "handle") {print $(i + 1); exit}}') && [ -n "$h" ]; do
-        nft delete rule inet cloudflare-warp input handle "$h" 2>/dev/null || break
+# Cari path cgroup (cgroup v2) dari proses layanan VPN yang berjalan sebagai root
+vpn_service_cgroups() {
+    local name pid path rel
+    for name in sshd dropbear badvpn udp; do
+        while read -r pid; do
+            [ -n "$pid" ] || continue
+            [ -r "/proc/$pid/cgroup" ] || continue
+            path=$(awk -F: '$1 == "0" && $2 == "" {print $3; exit}' "/proc/$pid/cgroup" 2>/dev/null)
+            [ -n "$path" ] || continue
+            rel="${path#/}"
+            case "$rel" in
+                system.slice/*.service|system.slice/*.scope) echo "$rel" ;;
+            esac
+        done < <(pgrep -x "$name" 2>/dev/null || true)
+    done | sort -u
+}
+
+# ---------- Routing ----------
+del_rule_prefs() {
+    local fam="$1"
+    shift
+    local pref
+    for pref in "$@"; do
+        while ip -"$fam" rule del pref "$pref" 2>/dev/null; do :; done
     done
-    while h=$(nft -a list chain inet cloudflare-warp output 2>/dev/null | awk '/scvpn-reply/{for (i = 1; i <= NF; i++) if ($i == "handle") {print $(i + 1); exit}}') && [ -n "$h" ]; do
-        nft delete rule inet cloudflare-warp output handle "$h" 2>/dev/null || break
-    done
 }
 
-# Kalau daemon berhenti mendadak, tabel nftables-nya bisa tertinggal dalam
-# keadaan policy drop -> seluruh koneksi masuk mati. Hapus saat tidak terpakai.
-nft_stale_cleanup() {
-    is_connected && return 0
-    warp_status_raw | grep -qi 'connecting' && return 0
-    have nft || return 0
-    nft list table inet cloudflare-warp >/dev/null 2>&1 || return 0
-    nft delete table inet cloudflare-warp 2>/dev/null || true
+PROBE_TABLE="5289"
+PROBE_PREF="5289"
+PROBE_DST="1.1.1.1/32"
+
+PRIVATE_NETS4="10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
+PRIVATE_NETS6="::1/128 fc00::/7 fe80::/10 ff00::/8"
+NFT_TABLE="scvpn_warp"
+CG_SIG_FILE="/run/sc-vpn-warp.cgsig"
+RPF_STATE="/run/sc-vpn-warp.rpfilter"
+STRIKE_FILE="/run/sc-vpn-warp.strikes"
+RX_STATE="/run/sc-vpn-warp.rx"
+BACKOFF_FILE="/run/sc-vpn-warp.backoff"
+GRACE_FILE="/run/sc-vpn-warp.grace"
+UP_FILE="/run/sc-vpn-warp.up"
+WARP_LOG="/var/log/sc-vpn-warp.log"
+
+# Subnet client OpenVPN (lihat setup.sh: server 10.8.0.0 & 20.8.0.0)
+OPENVPN_NETS="10.8.0.0/24 20.8.0.0/24"
+# Tujuan privat yang tidak boleh diarahkan ke WARP
+LOCAL_NETS4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+
+warp_log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$WARP_LOG" 2>/dev/null || true
+    # Jaga ukuran log
+    if [ -f "$WARP_LOG" ] && [ "$(stat -c %s "$WARP_LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        tail -n 500 "$WARP_LOG" >"$WARP_LOG.tmp" 2>/dev/null && mv -f "$WARP_LOG.tmp" "$WARP_LOG" 2>/dev/null || true
+    fi
 }
 
-# Teardown paksa: dipakai off/deadman/gagal-on. Jangan percaya status daemon;
-# putus tunnel, matikan daemon bila masih nyangkut, hapus tabel nft apa pun.
-force_teardown() {
-    disconnect_tunnel
-    if is_connected; then
-        systemctl stop "$SVC_UNIT" >/dev/null 2>&1 || true
-        sleep 1
-    fi
-    remove_nft_holes
-    if have nft && nft list table inet cloudflare-warp >/dev/null 2>&1; then
-        nft delete table inet cloudflare-warp 2>/dev/null || true
-    fi
-    remove_reply_routing
-    restore_dns
+probe_route_up() {
+    ip -4 route replace "$PROBE_DST" dev "$WARP_IFACE" table "$PROBE_TABLE"
+    del_rule_prefs 4 "$PROBE_PREF"
+    # iif lo = hanya trafik yang dibuat server sendiri (bukan trafik client yang di-forward)
+    ip -4 rule add pref "$PROBE_PREF" to "$PROBE_DST" iif lo lookup "$PROBE_TABLE"
 }
 
-# Verifikasi jalur balik SEBELUM WARP dinyatakan sehat. Probe keluar saja tidak
-# cukup: tunnel bisa mengalirkan data keluar sementara balasan SSH mati.
-# Gagal di sini = abort total di cmd_on/reconnect/guard, tunnel diputus.
-verify_inbound() {
-    have iptables || return 1
-    reply_mark_present || return 1
-    ip -4 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || return 1
-
-    local def route
-    def=$(default_iface)
-    [ -n "$def" ] || return 1
-    route=$(ip -4 route get 8.8.8.8 mark "$REPLY_MARK" 2>/dev/null) || return 1
-    case "$route" in
-        *dev\ "$def"*) : ;;
-        *) return 1 ;;
-    esac
-
-    if have nft && nft list table inet cloudflare-warp >/dev/null 2>&1; then
-        nft list chain inet cloudflare-warp input 2>/dev/null | grep -q 'scvpn-inbound' || return 1
-        nft list chain inet cloudflare-warp output 2>/dev/null | grep -q 'scvpn-reply' || return 1
-    fi
-    return 0
+probe_route_down() {
+    del_rule_prefs 4 "$PROBE_PREF"
+    ip -4 route flush table "$PROBE_TABLE" 2>/dev/null || true
 }
 
-# ---------- Instalasi ----------
-# Mengikuti halaman resmi Cloudflare:
-# https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/
-# APT: ambil pubkey.gpg -> keyring signed-by -> cloudflare-client.list -> apt install cloudflare-mesh (headless).
-install_pkg() {
-    have apt-get || { echo -e "${red}Sistem ini bukan Debian/Ubuntu (apt-get tidak ada).${neutral}"; return 1; }
-
-    local codename
-    codename=$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-}")
-    [ -n "$codename" ] || codename="jammy"
-    if ! curl -fsS --max-time 15 -o /dev/null "https://pkg.cloudflareclient.com/dists/$codename/Release"; then
-        codename="jammy"
-    fi
-
-    echo -e "${gray}Menambahkan repository Cloudflare (${codename})...${neutral}"
-    for dep in curl gpg; do
-        have "$dep" || DEBIAN_FRONTEND=noninteractive apt-get install -y "$dep" >/dev/null 2>&1 || true
-    done
-    install -d -m 0755 /usr/share/keyrings
-    if ! curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg 2>/dev/null \
-        | gpg --yes --dearmor -o "$REPO_KEYRING" 2>/dev/null; then
-        echo -e "${red}Gagal mengunduh kunci repository Cloudflare.${neutral}"
-        return 1
-    fi
-    echo "deb [signed-by=$REPO_KEYRING] https://pkg.cloudflareclient.com/ $codename main" >"$REPO_LIST"
-
-    DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1 || true
-    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflare-mesh >/dev/null 2>&1; then
-        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflare-warp >/dev/null 2>&1; then
-            echo -e "${red}Gagal memasang paket cloudflare-mesh/cloudflare-warp.${neutral}"
-            return 1
-        fi
-    fi
-    return 0
+cgroup_signature() {
+    local path inode
+    while read -r path; do
+        [ -n "$path" ] || continue
+        inode=$(stat -Lc '%i' "/sys/fs/cgroup/$path" 2>/dev/null || echo "?")
+        printf '%s %s\n' "$path" "$inode"
+    done < <(vpn_service_cgroups)
 }
 
-ensure_service() {
-    systemctl enable "$SVC_UNIT" >/dev/null 2>&1 || true
-    if ! systemctl is-active --quiet "$SVC_UNIT" 2>/dev/null; then
-        systemctl start "$SVC_UNIT" >/dev/null 2>&1 || true
-    fi
-    wait_daemon
-}
+cgroup_rules_apply() {
+    cgroup_supported || { rm -f "$CG_SIG_FILE"; return 0; }
 
-ensure_registration() {
-    if is_registered; then
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+
+    local paths path level inode sig cmd priv4 priv6
+    paths=$(vpn_service_cgroups)
+    if [ -z "$paths" ]; then
+        rm -f "$CG_SIG_FILE"
         return 0
     fi
-    echo -e "${gray}Mendaftarkan klien WARP...${neutral}"
-    warp-cli --accept-tos registration new >/dev/null 2>&1 || true
-    is_registered
-}
 
-apply_settings() {
-    warp-cli --accept-tos mode warp >/dev/null 2>&1 || true
-    warp-cli --accept-tos tunnel protocol set MASQUE >/dev/null 2>&1 || true
-}
+    priv4=$(printf '%s' "$PRIVATE_NETS4" | sed 's/ /, /g')
+    priv6=$(printf '%s' "$PRIVATE_NETS6" | sed 's/ /, /g')
 
-# ---------- Bersihkan implementasi lama (wgcf + policy routing) ----------
-purge_legacy() {
-    local p
-    systemctl stop wg-quick@warp warp-watchdog.timer warp-watchdog.service >/dev/null 2>&1 || true
-    systemctl disable wg-quick@warp warp-watchdog.timer >/dev/null 2>&1 || true
-    rm -f "$UNIT_DIR/warp-watchdog.service" "$UNIT_DIR/warp-watchdog.timer"
-    rm -rf "$UNIT_DIR/wg-quick@warp.service.d"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-
-    for p in 5280 5281 5282 5289; do
-        while ip -4 rule del pref "$p" 2>/dev/null; do :; done
-        while ip -6 rule del pref "$p" 2>/dev/null; do :; done
-    done
-    ip -4 route flush table 51820 2>/dev/null || true
-    ip -4 route flush table 5289 2>/dev/null || true
-    ip -6 route flush table 51820 2>/dev/null || true
-    have nft && nft delete table inet scvpn_warp 2>/dev/null || true
-
-    if have iptables; then
-        while iptables -t nat -D POSTROUTING -o warp -j MASQUERADE 2>/dev/null; do :; done
-        while iptables -t mangle -D FORWARD -o warp -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-        while iptables -t mangle -D OUTPUT -m owner --uid-owner 33 -j MARK --set-mark 0x1 2>/dev/null; do :; done
-        while iptables -t mangle -D PREROUTING -s 10.8.0.0/24 -j MARK --set-mark 0x1 2>/dev/null; do :; done
-        while iptables -t mangle -D PREROUTING -s 20.8.0.0/24 -j MARK --set-mark 0x1 2>/dev/null; do :; done
-    fi
-
-    rm -f /etc/wireguard/warp.conf /etc/wireguard/wgcf-profile.conf \
-          /etc/wireguard/warp.endpoint /etc/wireguard/sc-vpn-warp.enabled \
-          /usr/local/bin/wgcf /etc/wireguard/wgcf-account.toml
-    rmdir /etc/wireguard 2>/dev/null || true
-}
-
-cmd_install() {
-    require_root
-    purge_legacy
-
-    if is_installed; then
-        echo -e "${gray}Paket cloudflare sudah terpasang, memakai versi yang ada.${neutral}"
-    else
-        install_pkg || return 1
-    fi
-    if ! is_installed; then
-        echo -e "${red}warp-cli tidak ditemukan setelah instalasi.${neutral}"
+    if ! nft "add table inet $NFT_TABLE" 2>/dev/null || \
+       ! nft "add chain inet $NFT_TABLE out { type route hook output priority mangle + 10 ; policy accept ; }" 2>/dev/null || \
+       ! nft "add rule inet $NFT_TABLE out ct direction reply return" 2>/dev/null || \
+       ! nft "add rule inet $NFT_TABLE out ip daddr { $priv4 } return" 2>/dev/null || \
+       ! nft "add rule inet $NFT_TABLE out ip6 daddr { $priv6 } return" 2>/dev/null; then
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
         return 1
     fi
 
-    ensure_service || { echo -e "${red}Daemon warp-svc tidak mau jalan. Cek: journalctl -u warp-svc${neutral}"; return 1; }
-    if ! ensure_registration; then
-        echo -e "${red}Gagal mendaftarkan klien WARP (periksa koneksi internet).${neutral}"
-        return 1
-    fi
-    apply_settings
-
-    # Bila WARP sedang aktif, matikan dulu dengan urutan yang aman
-    # (daemon disconnect -> routing dilepas) supaya SSH tidak terputus.
-    if is_enabled; then
-        cmd_off >/dev/null 2>&1 || true
-    fi
-
-    mark_disabled
-    remove_nft_holes
-    nft_stale_cleanup
-    remove_reply_routing
-    disable_guard
-
-    echo -e "${green}✓ Klien WARP (warp-cli) siap, status: NONAKTIF.${neutral}"
-    echo -e "${gray}  Protokol    : MASQUE (UDP 443)${neutral}"
-    echo -e "${gray}  Mode        : seluruh trafik server + client VPN${neutral}"
-    echo -e "${yellow}  Aktifkan lewat menu Fitur -> WARP -> Aktifkan, atau: warp on${neutral}"
+    sig=""
+    while read -r path; do
+        [ -n "$path" ] || continue
+        [ -d "/sys/fs/cgroup/$path" ] || continue
+        level=$(awk -F/ '{print NF}' <<<"$path")
+        cmd="add rule inet $NFT_TABLE out socket cgroupv2 level $level \"$path\" meta mark set $WARP_MARK"
+        if nft "$cmd" 2>/dev/null; then
+            inode=$(stat -Lc '%i' "/sys/fs/cgroup/$path" 2>/dev/null || echo "?")
+            sig+="${path} ${inode}"$'\n'
+        fi
+    done <<<"$paths"
+    printf '%s' "$sig" >"$CG_SIG_FILE"
     return 0
 }
 
-# ---------- Guard (systemd timer) ----------
-write_guard_units() {
-    cat >"$GUARD_SERVICE" <<EOF
-[Unit]
-Description=SC-VPN WARP guard (routing & firewall)
-After=$SVC_UNIT
-
-[Service]
-Type=oneshot
-ExecStart=$SELF guard
-EOF
-
-    cat >"$GUARD_TIMER" <<EOF
-[Unit]
-Description=SC-VPN WARP guard timer
-
-[Timer]
-OnBootSec=5s
-OnUnitActiveSec=${GUARD_TICK}s
-AccuracySec=1s
-Unit=warp-guard.service
-
-[Install]
-WantedBy=timers.target
-EOF
-}
-
-enable_guard() {
-    write_guard_units
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable warp-guard.timer >/dev/null 2>&1 || true
-    systemctl restart warp-guard.timer >/dev/null 2>&1 || systemctl start warp-guard.timer >/dev/null 2>&1 || true
-}
-
-disable_guard() {
-    systemctl stop warp-guard.timer warp-guard.service >/dev/null 2>&1 || true
-    systemctl disable warp-guard.timer >/dev/null 2>&1 || true
-}
-
-# ---------- Deadman: WARP otomatis mati bila admin tidak konfirmasi ----------
-schedule_deadman() {
-    rm -f "$CONFIRMED_FILE"
-    systemctl stop "$DEADMAN_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl reset-failed "$DEADMAN_UNIT.service" "$DEADMAN_UNIT.timer" >/dev/null 2>&1 || true
-    if have systemd-run; then
-        systemd-run --collect --unit="$DEADMAN_UNIT" --on-active="${DEADMAN_TIMEOUT}s" \
-            --description="SC-VPN WARP deadman" "$SELF" deadman >/dev/null 2>&1 && return 0
+cgroup_rules_stale() {
+    cgroup_supported || return 1
+    local cur old
+    cur=$(cgroup_signature)
+    old=$(cat "$CG_SIG_FILE" 2>/dev/null || true)
+    [ "$cur" = "$old" ] || return 0
+    if [ -n "$cur" ] && ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+        return 0
     fi
-    (setsid bash -c "sleep $DEADMAN_TIMEOUT; $SELF deadman" >/dev/null 2>&1 &) || true
+    return 1
 }
 
-cancel_deadman() {
-    systemctl stop "$DEADMAN_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl reset-failed "$DEADMAN_UNIT.service" "$DEADMAN_UNIT.timer" >/dev/null 2>&1 || true
+# Owner/socket match hanya valid langsung di chain OUTPUT (bukan user chain)
+del_rule_loop() {
+    local bin="$1"
+    shift
+    while $bin -t mangle -D OUTPUT "$@" 2>/dev/null; do :; done
 }
 
-deadman_pending() {
-    systemctl is-active --quiet "$DEADMAN_UNIT.timer" 2>/dev/null
-}
+cleanup_output_rules() {
+    local bin="$1" nets net
+    if [ "$bin" = "ip6tables" ]; then nets="$PRIVATE_NETS6"; else nets="$PRIVATE_NETS4"; fi
 
-cmd_deadman() {
-    require_root
-    is_confirmed && exit 0
-    is_enabled || exit 0
-    log "deadman: WARP tidak dikonfirmasi ${DEADMAN_TIMEOUT}s -> dimatikan agar server tidak terkunci"
-    force_teardown
-    disable_guard
-    mark_disabled
-}
-
-# ---------- koneksi ----------
-# Pemantau lubang firewall: daemon memasang tabel nftables dengan policy drop
-# begitu tunnel naik. Tanpa lubang, SSH/Xray/OpenVPN diblokir. Pemantau ini
-# memasangnya <=1 detik setelah tabel muncul.
-spawn_hole_watcher() {
-    local pf="$STATE_DIR/holewatch.pid" pid
-    if [ -f "$pf" ]; then
-        pid=$(cat "$pf" 2>/dev/null)
-        [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && return 0
+    del_rule_loop "$bin" -m conntrack --ctdir REPLY -j RETURN
+    for net in $nets; do
+        del_rule_loop "$bin" -d "$net" -j RETURN
+    done
+    if [ -n "$XRAY_UID" ]; then
+        del_rule_loop "$bin" -m owner --uid-owner "$XRAY_UID" -j MARK --set-mark "$WARP_MARK"
     fi
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    (
-        for _ in $(seq 1 120); do
-            if nft list table inet cloudflare-warp >/dev/null 2>&1; then
-                apply_nft_holes
-            fi
-            sleep 1
+}
+
+# Penanda trafik client OpenVPN (paket yang di-forward, bukan paket server).
+# Sebelumnya dipakai `ip rule from 10.8.0.0/24`, tetapi rule itu juga menangkap
+# paket server -> client (src 10.8.0.1) sehingga balasan OpenVPN dibuang ke WARP
+# dan client tidak bisa internet. Mark di PREROUTING hanya kena trafik forward.
+cleanup_forward_marks() {
+    local bin="$1"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    local net d
+    for net in $OPENVPN_NETS; do
+        while $bin -t mangle -D PREROUTING -s "$net" -j MARK --set-mark "$WARP_MARK" 2>/dev/null; do :; done
+        for d in $LOCAL_NETS4; do
+            while $bin -t mangle -D PREROUTING -s "$net" -d "$d" -j RETURN 2>/dev/null; do :; done
         done
-        rm -f "$pf"
-    ) >/dev/null 2>&1 &
-    echo $! >"$pf" 2>/dev/null || true
+    done
 }
 
-connect_tunnel() {
-    spawn_hole_watcher
-    timeout 90 warp-cli --accept-tos connect >/dev/null 2>&1 || true
-    wait_connected
+apply_forward_marks() {
+    local net d
+    for net in $OPENVPN_NETS; do
+        for d in $LOCAL_NETS4; do
+            iptables -t mangle -A PREROUTING -s "$net" -d "$d" -j RETURN
+        done
+        iptables -t mangle -A PREROUTING -s "$net" -j MARK --set-mark "$WARP_MARK"
+    done
 }
 
-disconnect_tunnel() {
-    timeout 30 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+routing_installed() {
+    command -v iptables >/dev/null 2>&1 || return 1
+    iptables -t mangle -S OUTPUT 2>/dev/null | grep -Eq -- "(--set-mark|--set-xmark) $WARP_MARK([^0-9a-f]|$)" || return 1
+    ip -4 rule show 2>/dev/null | grep -q "fwmark $WARP_MARK lookup $WARP_TABLE"
+}
+
+route_up() {
+    # rp_filter longgar selama WARP aktif agar balasan dari interface warp tidak drop.
+    # Efektif = max(all, default, iface), jadi ketiganya perlu dilonggarkan.
+    if [ ! -f "$RPF_STATE" ]; then
+        printf '%s %s\n' \
+            "$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo '')" \
+            "$(sysctl -n net.ipv4.conf.default.rp_filter 2>/dev/null || echo '')" >"$RPF_STATE" 2>/dev/null || true
+    fi
+    local rpf
+    for rpf in all default; do
+        if [ "$(sysctl -n "net.ipv4.conf.$rpf.rp_filter" 2>/dev/null || echo 0)" = "1" ]; then
+            sysctl -qw "net.ipv4.conf.$rpf.rp_filter=2" 2>/dev/null || true
+        fi
+    done
+    if [ -e "/proc/sys/net/ipv4/conf/$WARP_IFACE/rp_filter" ]; then
+        if [ "$(cat "/proc/sys/net/ipv4/conf/$WARP_IFACE/rp_filter" 2>/dev/null || echo 0)" != "0" ]; then
+            sysctl -qw "net.ipv4.conf.${WARP_IFACE}.rp_filter=0" 2>/dev/null || true
+        fi
+    fi
+
+    # Route probe selalu dipasang agar pengecekan tunnel bisa lewat warp
+    probe_route_up
+
+    # Sedang probing endpoint: jangan pasang routing penuh dulu agar trafik client
+    # tidak diarahkan ke tunnel yang belum tentu hidup.
+    [ -f "$PROBE_FLAG" ] && return 0
+
+    load_ids
+    command -v iptables >/dev/null 2>&1 || return 1
+
+    # Bersihkan rule lama (idempoten) lalu tulis ulang
+    cleanup_output_rules iptables
+    cleanup_forward_marks iptables
+    if command -v ip6tables >/dev/null 2>&1; then
+        cleanup_output_rules ip6tables
+        cleanup_forward_marks ip6tables
+    fi
+
+    # --- IPv4 (rule socket match harus langsung di OUTPUT) ---
+    local pos=1 net
+    if ! iptables -t mangle -I OUTPUT "$pos" -m conntrack --ctdir REPLY -j RETURN 2>/dev/null; then
+        echo "WARP: gagal memasang rule conntrack di OUTPUT" >&2
+        return 1
+    fi
+    pos=$((pos + 1))
+    for net in $PRIVATE_NETS4; do
+        iptables -t mangle -I OUTPUT "$pos" -d "$net" -j RETURN
+        pos=$((pos + 1))
+    done
+
+    # Xray berjalan sebagai www-data
+    if [ -n "$XRAY_UID" ]; then
+        if ! iptables -t mangle -I OUTPUT "$pos" -m owner --uid-owner "$XRAY_UID" -j MARK --set-mark "$WARP_MARK"; then
+            echo "WARP: gagal memasang rule owner di OUTPUT" >&2
+            return 1
+        fi
+        pos=$((pos + 1))
+    fi
+
+    # --- IPv6 (hanya jika interface warp punya IPv6) ---
+    local has_v6=0
+    if command -v ip6tables >/dev/null 2>&1 && ip -6 addr show dev "$WARP_IFACE" 2>/dev/null | grep -q "inet6"; then
+        has_v6=1
+        local pos6=1
+        ip6tables -t mangle -I OUTPUT "$pos6" -m conntrack --ctdir REPLY -j RETURN 2>/dev/null || true
+        pos6=$((pos6 + 1))
+        for net in $PRIVATE_NETS6; do
+            ip6tables -t mangle -I OUTPUT "$pos6" -d "$net" -j RETURN
+            pos6=$((pos6 + 1))
+        done
+        if [ -n "$XRAY_UID" ]; then
+            ip6tables -t mangle -I OUTPUT "$pos6" -m owner --uid-owner "$XRAY_UID" -j MARK --set-mark "$WARP_MARK" 2>/dev/null || true
+            pos6=$((pos6 + 1))
+        fi
+    fi
+
+    # SSH/dropbear tunnel, badvpn, udp-custom via cgroup v2 (nftables)
+    if cgroup_supported; then
+        if ! cgroup_rules_apply; then
+            echo "WARP: peringatan: gagal memasang aturan cgroup (SSH tunnel/badvpn/udp-custom tidak lewat WARP)" >&2
+        fi
+    fi
+
+    # --- Trafik client OpenVPN (forward) ---
+    apply_forward_marks || {
+        echo "WARP: gagal memasang mark trafik OpenVPN" >&2
+        warp_log "route-up gagal: mark OpenVPN"
+        route_down
+        return 1
+    }
+
+    # --- Route & policy rule IPv4 ---
+    ip -4 route replace default dev "$WARP_IFACE" table "$WARP_TABLE" || {
+        echo "WARP: gagal memasang route default WARP" >&2
+        warp_log "route-up gagal: route default"
+        route_down
+        return 1
+    }
+    # pref 5281/5282 hanya dibersihkan: rule `from 10.8/20.8` lama merusak OpenVPN
+    del_rule_prefs 4 "$RULE_PREF_BASE" "$((RULE_PREF_BASE + 1))" "$((RULE_PREF_BASE + 2))"
+    ip -4 rule add pref "$RULE_PREF_BASE" fwmark "$WARP_MARK" lookup "$WARP_TABLE" || {
+        echo "WARP: gagal memasang ip rule fwmark" >&2
+        warp_log "route-up gagal: ip rule fwmark"
+        route_down
+        return 1
+    }
+
+    # --- Route & policy rule IPv6 ---
+    if [ "$has_v6" = 1 ]; then
+        ip -6 route replace default dev "$WARP_IFACE" table "$WARP_TABLE"
+        del_rule_prefs 6 "$RULE_PREF_BASE"
+        ip -6 rule add pref "$RULE_PREF_BASE" fwmark "$WARP_MARK" lookup "$WARP_TABLE"
+    fi
+
+    # --- NAT & MSS clamp ---
+    if ! iptables -t nat -C POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null; then
+        iptables -t nat -A POSTROUTING -o "$WARP_IFACE" -j MASQUERADE
+    fi
+    if ! iptables -t mangle -C FORWARD -o "$WARP_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+        iptables -t mangle -A FORWARD -o "$WARP_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    fi
+    if [ "$has_v6" = 1 ]; then
+        if ! ip6tables -t nat -C POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null; then
+            ip6tables -t nat -A POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null || true
+        fi
+        if ! ip6tables -t mangle -C FORWARD -o "$WARP_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+            ip6tables -t mangle -A FORWARD -o "$WARP_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+        fi
+    fi
+
+    # Verifikasi: mark 0x1 harus benar-benar keluar lewat warp
+    if ! ip -4 route get 8.8.8.8 mark "$WARP_MARK" 2>/dev/null | grep -q "dev $WARP_IFACE"; then
+        echo "WARP: verifikasi routing gagal (mark tidak menuju $WARP_IFACE)" >&2
+        route_down
+        return 1
+    fi
+
+    warp_log "route-up ok (endpoint $(get_endpoint))"
+    return 0
+}
+
+route_down() {
+    local bin
+
+    load_ids
+    if command -v iptables >/dev/null 2>&1; then
+        cleanup_output_rules iptables
+        cleanup_forward_marks iptables
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        cleanup_output_rules ip6tables
+        cleanup_forward_marks ip6tables
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    fi
+    rm -f "$CG_SIG_FILE"
+
+    for bin in iptables ip6tables; do
+        command -v "$bin" >/dev/null 2>&1 || continue
+        while $bin -t nat -D POSTROUTING -o "$WARP_IFACE" -j MASQUERADE 2>/dev/null; do :; done
+        while $bin -t mangle -D FORWARD -o "$WARP_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    done
+
+    del_rule_prefs 4 "$RULE_PREF_BASE" "$((RULE_PREF_BASE + 1))" "$((RULE_PREF_BASE + 2))"
+    del_rule_prefs 6 "$RULE_PREF_BASE"
+    probe_route_down
+    ip -4 route flush table "$WARP_TABLE" 2>/dev/null || true
+    ip -6 route flush table "$WARP_TABLE" 2>/dev/null || true
+
+    # Kembalikan rp_filter semula
+    if [ -f "$RPF_STATE" ]; then
+        local orig_all orig_def
+        read -r orig_all orig_def <"$RPF_STATE" 2>/dev/null || true
+        if [ -n "${orig_all:-}" ]; then
+            sysctl -qw net.ipv4.conf.all.rp_filter="$orig_all" 2>/dev/null || true
+        fi
+        if [ -n "${orig_def:-}" ]; then
+            sysctl -qw net.ipv4.conf.default.rp_filter="$orig_def" 2>/dev/null || true
+        fi
+        rm -f "$RPF_STATE"
+    fi
+
+    rm -f "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$UP_FILE"
+    return 0
+}
+
+# ---------- Tunnel helpers ----------
+probe_warp() {
+    local tries="${1:-1}" out i
+    for ((i = 1; i <= tries; i++)); do
+        out=$(curl -4 -fsS --connect-timeout 4 --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || out=""
+        if printf '%s\n' "$out" | grep -q '^warp=on'; then
+            return 0
+        fi
+        [ "$i" -lt "$tries" ] && sleep 1
+    done
+    return 1
+}
+
+set_endpoint() {
+    local ep="$1"
+    [ -f "$WG_CONF" ] || return 1
+    sed -i "s|^[[:space:]]*Endpoint[[:space:]]*=.*|Endpoint = ${ep}|" "$WG_CONF"
+}
+
+get_endpoint() {
+    [ -f "$WG_CONF" ] || return 0
+    grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$WG_CONF" | head -1 | cut -d= -f2- | tr -d ' \t\r'
+}
+
+endpoint_candidates() {
+    local ip
+    [ -f "$ENDPOINT_FILE" ] && cat "$ENDPOINT_FILE"
+    get_endpoint
+    while read -r ip; do
+        [ -n "$ip" ] && echo "${ip}:2408"
+    done < <(getent ahostsv4 engage.cloudflareclient.com 2>/dev/null | awk '{print $1}' | sort -u)
+    for ip in 162.159.192.1 162.159.193.1 162.159.195.1 162.159.204.1; do
+        echo "${ip}:2408"
+    done
+    for ip in 162.159.192.1 162.159.193.1 162.159.195.1 162.159.204.1; do
+        echo "${ip}:500"
+        echo "${ip}:1701"
+    done
+}
+
+tunnel_running() {
+    wg show "$WARP_IFACE" >/dev/null 2>&1
+}
+
+wg_handshake_age() {
+    local hs now
+    hs=$(wg show "$WARP_IFACE" latest-handshakes 2>/dev/null | awk 'NR==1{print $2+0}')
+    [[ "${hs:-0}" =~ ^[0-9]+$ ]] || hs=0
+    if [ "$hs" -le 0 ]; then
+        echo 999999
+        return 0
+    fi
+    now=$(date +%s)
+    echo $((now - hs))
+}
+
+wg_rx_bytes() {
+    local rx
+    rx=$(wg show "$WARP_IFACE" transfer 2>/dev/null | awk 'NR==1{print $2+0}')
+    [[ "${rx:-0}" =~ ^[0-9]+$ ]] || rx=0
+    echo "$rx"
+}
+
+# Sehat = probe ke 1.1.1.1 sukses, atau ada trafik masuk yang benar-benar data.
+# PENTING: keepalive WireGuard hanya ~32-100 byte. Kalau pertumbuhan rx sekecil
+# itu dianggap sehat, tunnel yang hanya membalas keepalive (data plane mati)
+# akan terus dianggap hidup dan client tetap diarahkan ke tunnel yang blackhole.
+MIN_RX_GROWTH=1024
+tunnel_healthy() {
+    tunnel_running || return 1
+    local rx prev delta=0
+    rx=$(wg_rx_bytes)
+    prev=$(cat "$RX_STATE" 2>/dev/null || echo 0)
+    [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
+    [ "$rx" -gt "$prev" ] && delta=$((rx - prev))
+    printf '%s\n' "$rx" >"$RX_STATE" 2>/dev/null || true
+    [ "$delta" -ge "$MIN_RX_GROWTH" ] && return 0
+    local out
+    out=$(curl -4 -fsS --connect-timeout 2 --max-time 4 https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || out=""
+    printf '%s\n' "$out" | grep -q '^warp=on'
+}
+
+# Tunnel satu arah: Cloudflare menerima trafik kita tetapi tidak membalas
+# (handshake tetap jalan karena hanya beberapa paket kecil).
+tunnel_oneway() {
+    local rx tx
+    read -r rx tx < <(wg show "$WARP_IFACE" transfer 2>/dev/null | awk 'NR==1{print $2+0, $3+0}')
+    [[ "${rx:-}" =~ ^[0-9]+$ && "${tx:-}" =~ ^[0-9]+$ ]] || return 1
+    [ "$tx" -gt 1048576 ] || return 1
+    [ "$rx" -lt $((tx / 1000)) ]
+}
+
+wait_for_handshake() {
     local i
-    for i in $(seq 1 10); do
-        is_connected || return 0
+    for ((i = 1; i <= 8; i++)); do
+        tunnel_running || return 1
+        [ "$(wg_handshake_age)" -lt 120 ] && return 0
         sleep 1
     done
-    return 0
+    return 1
 }
 
-restore_dns() {
-    [ -f "$DNS_BACKUP" ] || return 0
-    grep -Eq '127\.2\.0\.[0-9]+|127\.0\.2\.[0-9]+' /etc/resolv.conf 2>/dev/null || return 0
-    cp -f "$DNS_BACKUP" /etc/resolv.conf 2>/dev/null || true
+bringup_allowed() {
+    [ -f "$BACKOFF_FILE" ] || return 0
+    local next
+    next=$(awk '{print $1+0}' "$BACKOFF_FILE" 2>/dev/null || echo 0)
+    [[ "$next" =~ ^[0-9]+$ ]] || next=0
+    [ "$(date +%s)" -ge "$next" ]
 }
 
-backup_dns() {
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    [ -f "$DNS_BACKUP" ] || cp -f /etc/resolv.conf "$DNS_BACKUP" 2>/dev/null || true
-}
-
-clear_backoff() { rm -f "$BACKOFF_FILE"; }
-
-backoff_waiting() {
-    local nx
-    [ -f "$BACKOFF_FILE" ] || return 1
-    nx=$(awk '{print $1+0}' "$BACKOFF_FILE" 2>/dev/null || echo 0)
-    [[ "$nx" =~ ^[0-9]+$ ]] || return 1
-    [ "$nx" -gt "$(date +%s)" ]
-}
-
-record_failure() {
+record_bringup_failure() {
     local n delay
     n=$(awk '{print $2+0}' "$BACKOFF_FILE" 2>/dev/null || echo 0)
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     n=$((n + 1))
     case "$n" in
-        1) delay=60 ;;
-        2) delay=180 ;;
-        3) delay=600 ;;
+        1) delay=30 ;;
+        2) delay=60 ;;
+        3) delay=180 ;;
+        4) delay=600 ;;
         *) delay=21600 ;;
     esac
-    printf '%s %s\n' "$(( $(date +%s) + delay ))" "$n" >"$BACKOFF_FILE" 2>/dev/null || true
+    printf '%s %s\n' "$(( $(date +%s) + delay ))" "$n" >"$BACKOFF_FILE"
     if [ "$delay" -ge 21600 ]; then
-        log "gagal ${n}x; berhenti mencoba 6 jam (jalankan: warp reconnect)"
+        warp_log "sudah ${n}x gagal; berhenti mencoba 6 jam (cek: warp doctor / warp reconnect)"
     else
-        log "gagal ke-${n}; coba lagi dalam ${delay}s"
+        warp_log "percobaan berikutnya ditunda ${delay}s (kegagalan ke-${n})"
     fi
+}
+
+# Tunnel WARP di VPS ini bisa "naik" lalu mati beberapa detik kemudian.
+# Soak menjaga routing client tetap belum dipasang sampai tunnel terbukti stabil.
+soak_tunnel() {
+    local i
+    for ((i = 1; i <= 3; i++)); do
+        sleep 15
+        tunnel_running || return 1
+        probe_warp 1 || return 1
+    done
+    return 0
+}
+
+try_bring_up() {
+    is_installed || { echo -e "${red}WARP belum terpasang. Jalankan: warp install${neutral}"; return 1; }
+    command -v wg-quick >/dev/null 2>&1 || { echo -e "${red}wg-quick tidak ditemukan.${neutral}"; return 1; }
+
+    local ep tried=0 start=$SECONDS
+    echo -e "${yellow}Menghubungkan ke Cloudflare WARP...${neutral}"
+
+    touch "$PROBE_FLAG"
+    while read -r ep; do
+        [ -n "$ep" ] || continue
+        [ $((SECONDS - start)) -ge 150 ] && break
+        tried=$((tried + 1))
+        [ "$tried" -le 12 ] || break
+
+        set_endpoint "$ep"
+        systemctl reset-failed wg-quick@warp >/dev/null 2>&1 || true
+        systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+        if systemctl start wg-quick@warp >/dev/null 2>&1 && wait_for_handshake; then
+            # Soak dulu: tunnel harus lolos probe ~45 detik sebelum trafik client
+            # diarahkan ke WARP (PROBE_FLAG masih aktif, routing client belum dipasang).
+            if probe_warp 2 && soak_tunnel; then
+                echo "$ep" >"$ENDPOINT_FILE"
+                rm -f "$PROBE_FLAG" "$STRIKE_FILE"
+                date +%s >"$GRACE_FILE"
+                date +%s >"$UP_FILE"
+                if route_up; then
+                    echo -e "${green}✓ Terhubung via WARP endpoint ${ep}${neutral}"
+                    return 0
+                fi
+                warp_log "route-up gagal untuk $ep"
+            else
+                warp_log "probe/soak gagal untuk $ep"
+            fi
+        else
+            warp_log "handshake gagal untuk $ep"
+        fi
+        systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    done < <(endpoint_candidates | awk '!seen[$0]++')
+
+    rm -f "$PROBE_FLAG"
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    warp_log "bring-up gagal: semua endpoint dicoba"
+    return 1
+}
+
+# ---------- Install ----------
+download_wgcf() {
+    local arch url
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        armv7l|armv7) arch="armv7" ;;
+        i386|i686) arch="386" ;;
+        *) echo -e "${red}Arsitektur tidak didukung untuk wgcf: $(uname -m)${neutral}"; return 1 ;;
+    esac
+
+    if [ -x "$WGCF" ]; then
+        return 0
+    fi
+
+    url=$(curl -fsSL --max-time 15 https://api.github.com/repos/ViRb3/wgcf/releases/latest 2>/dev/null \
+        | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*linux_'"$arch"'"' \
+        | head -1 | sed -E 's/.*"(https[^"]+)"/\1/')
+    if [ -z "$url" ]; then
+        url="https://github.com/ViRb3/wgcf/releases/download/v${WGCF_FALLBACK_VERSION}/wgcf_${WGCF_FALLBACK_VERSION}_linux_${arch}"
+    fi
+
+    echo -e "${gray}Mengunduh wgcf (${arch})...${neutral}"
+    if curl -fL --max-time 90 -o "$WGCF" "$url" && chmod 755 "$WGCF"; then
+        return 0
+    fi
+    rm -f "$WGCF"
+    echo -e "${red}Gagal mengunduh wgcf dari: ${url}${neutral}"
+    return 1
+}
+
+write_units() {
+    cat >"$WATCHDOG_SERVICE" <<EOF
+[Unit]
+Description=SC-VPN WARP Watchdog (fail-open)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+ExecStart=${SELF} watchdog
+EOF
+
+    cat >"$WATCHDOG_TIMER" <<EOF
+[Unit]
+Description=SC-VPN WARP Watchdog Timer
+
+[Timer]
+OnBootSec=20s
+OnActiveSec=10s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=warp-watchdog.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    mkdir -p "$WG_OVERRIDE_DIR"
+    cat >"$WG_OVERRIDE_FILE" <<EOF
+[Unit]
+After=network-online.target netfilter-persistent.service
+Wants=network-online.target
+EOF
+}
+
+generate_warp_conf() {
+    [ -s "$WG_PROFILE" ] || return 1
+    local privkey pubkey endpoint addr4 addr6 addr6_line allowed
+    local -a addrs=()
+
+    privkey=$(grep -E '^[[:space:]]*PrivateKey[[:space:]]*=' "$WG_PROFILE" | head -1 | cut -d= -f2- | tr -d ' \t\r')
+    pubkey=$(awk '/^\[Peer\]/{f=1} f && /^[[:space:]]*PublicKey[[:space:]]*=/{sub(/^[^=]*=[[:space:]]*/,""); gsub(/[ \t\r]/,""); print; exit}' "$WG_PROFILE")
+    endpoint=$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$WG_PROFILE" | head -1 | cut -d= -f2- | tr -d ' \t\r')
+
+    mapfile -t addrs < <(grep -E '^[[:space:]]*Address[[:space:]]*=' "$WG_PROFILE" | cut -d= -f2- | tr -d ' \t\r' | tr ',' '\n' | sed '/^$/d')
+    addr4=$(printf '%s\n' "${addrs[@]}" | grep -v ':' | head -1)
+    addr6=$(printf '%s\n' "${addrs[@]}" | grep ':' | head -1)
+
+    [ -n "$privkey" ] && [ -n "$pubkey" ] && [ -n "$endpoint" ] && [ -n "$addr4" ] || return 1
+
+    # Hanya pakai IPv6 jika IPv6 aktif di server
+    local ipv6_ok=0
+    if [ -f /proc/net/if_inet6 ] && [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)" = "0" ]; then
+        ipv6_ok=1
+    fi
+
+    addr6_line=""
+    allowed="0.0.0.0/0"
+    if [ -n "$addr6" ] && [ "$ipv6_ok" = 1 ]; then
+        addr6_line="Address = ${addr6}"
+        allowed="0.0.0.0/0, ::/0"
+    fi
+
+    {
+        echo "[Interface]"
+        echo "PrivateKey = ${privkey}"
+        echo "Address = ${addr4}"
+        [ -n "$addr6_line" ] && echo "$addr6_line"
+        echo "MTU = 1280"
+        echo "Table = off"
+        echo "PostUp = ${SELF} route-up"
+        echo "PostDown = ${SELF} route-down"
+        echo ""
+        echo "[Peer]"
+        echo "PublicKey = ${pubkey}"
+        echo "AllowedIPs = ${allowed}"
+        echo "Endpoint = ${endpoint}"
+        echo "PersistentKeepalive = 25"
+    } >"$WG_CONF"
+    chmod 600 "$WG_CONF"
+}
+
+cmd_install() {
+    require_root
+
+    echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
+    echo -e "${green}         INSTALL CLOUDFLARE WARP (CLIENT VPN)            ${neutral}"
+    echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
+
+    # Pastikan script ada di lokasi yang dipakai wg-quick
+    if [ -f "$0" ] && [ "$(readlink -f "$0" 2>/dev/null)" != "$SELF" ]; then
+        install -m 755 "$0" "$SELF" 2>/dev/null || true
+    fi
+    if [ ! -x "$SELF" ]; then
+        echo -e "${red}Tidak dapat memasang script ke ${SELF}.${neutral}"
+        return 1
+    fi
+
+    # Dependensi
+    if ! command -v wg-quick >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v nft >/dev/null 2>&1; then
+        echo -e "${gray}Memasang wireguard-tools, curl & nftables...${neutral}"
+        apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-tools curl ca-certificates nftables >/dev/null 2>&1 || true
+    fi
+    if ! command -v wg-quick >/dev/null 2>&1; then
+        echo -e "${red}Gagal memasang wireguard-tools.${neutral}"
+        return 1
+    fi
+    if ! command -v nft >/dev/null 2>&1; then
+        echo -e "${yellow}Peringatan: nft tidak tersedia; cakupan SSH tunnel/badvpn/udp-custom via cgroup tidak aktif.${neutral}"
+    else
+        # nftables.service bawaan berisi "flush ruleset" dan akan menghapus rule
+        # iptables panel (NAT OpenVPN/DNS) setiap boot. Matikan bila isinya kosong.
+        if systemctl is-enabled nftables.service >/dev/null 2>&1; then
+            if ! grep -Evq '^[[:space:]]*(#|$)|^[[:space:]]*flush[[:space:]]+ruleset[[:space:]]*$' /etc/nftables.conf 2>/dev/null; then
+                systemctl disable nftables.service >/dev/null 2>&1 || true
+                echo -e "${gray}nftables.service dinonaktifkan agar tidak menghapus rule iptables panel saat boot.${neutral}"
+            fi
+        fi
+    fi
+
+    if ! modprobe wireguard >/dev/null 2>&1; then
+        echo -e "${gray}Modul WireGuard belum tersedia, mencoba wireguard-dkms...${neutral}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wireguard-dkms >/dev/null 2>&1 || true
+        modprobe wireguard >/dev/null 2>&1 || true
+    fi
+    if ! modprobe wireguard >/dev/null 2>&1; then
+        echo -e "${red}Kernel tidak mendukung WireGuard. Pastikan kernel >= 5.6 atau headers tersedia untuk DKMS.${neutral}"
+        return 1
+    fi
+
+    # wgcf
+    if ! download_wgcf; then
+        return 1
+    fi
+
+    mkdir -p "$WG_DIR"
+    chmod 700 "$WG_DIR"
+
+    if [ ! -s "$WG_ACCOUNT" ]; then
+        echo -e "${gray}Mendaftarkan akun WARP gratis (wgcf)...${neutral}"
+        if ! (cd "$WG_DIR" && "$WGCF" register --accept-tos >/dev/null 2>&1); then
+            echo -e "${red}Gagal mendaftarkan akun WARP (periksa koneksi internet).${neutral}"
+            return 1
+        fi
+        chmod 600 "$WG_ACCOUNT"
+    fi
+
+    if [ ! -s "$WG_PROFILE" ]; then
+        if ! (cd "$WG_DIR" && "$WGCF" generate >/dev/null 2>&1); then
+            echo -e "${red}Gagal membuat profil WireGuard WARP.${neutral}"
+            return 1
+        fi
+        chmod 600 "$WG_PROFILE"
+    fi
+
+    if ! is_installed; then
+        if ! generate_warp_conf; then
+            echo -e "${red}Gagal membuat ${WG_CONF}.${neutral}"
+            return 1
+        fi
+    else
+        chmod 600 "$WG_CONF"
+    fi
+
+    write_units
+    systemctl daemon-reload
+
+    echo -e "${green}✓ WARP berhasil diinstal (status: NONAKTIF).${neutral}"
+    echo -e "${gray}  Konfigurasi : ${WG_CONF}${neutral}"
+    echo -e "${gray}  Akun wgcf   : ${WG_ACCOUNT}${neutral}"
+    echo -e "${gray}  Endpoint    : $(get_endpoint)${neutral}"
+    echo -e "${yellow}  Aktifkan lewat menu: Fitur -> WARP -> Aktifkan, atau jalankan: warp on${neutral}"
+    return 0
 }
 
 # ---------- On / Off / Reconnect ----------
-cmd_on() {
-    require_root
-    local force=0
-    [ "${1:-}" = "--force" ] && force=1
+enable_watchdog() {
+    # Pastikan unit systemd selalu versi terbaru (mis. setelah update script)
+    write_units
+    systemctl daemon-reload >/dev/null 2>&1 || true
 
-    if ! is_installed; then
-        echo -e "${yellow}WARP belum terpasang, memasang sekarang...${neutral}"
-        cmd_install || return 1
-    fi
-    purge_legacy
-    ensure_service || { echo -e "${red}Daemon warp-svc tidak mau jalan.${neutral}"; return 1; }
-    if ! is_registered; then
-        ensure_registration || { echo -e "${red}Klien WARP belum terdaftar. Jalankan: warp install${neutral}"; return 1; }
-    fi
-    apply_settings
-
-    mark_enabled
-    clear_backoff
-    rm -f "$STRIKE_FILE"
-    backup_dns
-    apply_reply_routing
-
-    if [ "$force" = 1 ]; then
-        date +%s >"$CONFIRMED_FILE"
-    else
-        schedule_deadman
-    fi
-
-    echo -e "${yellow}Menyambung ke Cloudflare WARP (MASQUE)...${neutral}"
-    if ! connect_tunnel; then
-        log "gagal connect"
-        force_teardown
-        disable_guard
-        mark_disabled
-        cancel_deadman
-        echo -e "${red}✗ Gagal terhubung ke WARP.${neutral}"
-        echo -e "${yellow}  Tidak ada perubahan: seluruh trafik tetap lewat IP VPS.${neutral}"
-        echo -e "${gray}  Detail: journalctl -u warp-svc -n 30${neutral}"
-        return 1
-    fi
-
-    apply_reply_routing
-    apply_nft_holes || true
-
-    local st
-    st=$(probe_state)
-    if [ "$st" != "on" ]; then
-        log "tunnel tersambung tetapi probe=$st -> dibatalkan"
-        force_teardown
-        disable_guard
-        mark_disabled
-        cancel_deadman
-        echo -e "${red}✗ Tunnel WARP tidak mengalirkan data (probe: $st).${neutral}"
-        echo -e "${yellow}  WARP dimatikan; seluruh trafik kembali lewat IP VPS.${neutral}"
-        echo -e "${gray}  Coba protokol lain: warp proto wireguard${neutral}"
-        return 1
-    fi
-
-    if ! verify_inbound; then
-        log "verifikasi jalur balik gagal -> dibatalkan (SSH tidak aman)"
-        force_teardown
-        disable_guard
-        mark_disabled
-        cancel_deadman
-        echo -e "${red}✗ Jalur balik SSH/gagal diverifikasi. WARP dibatalkan.${neutral}"
-        echo -e "${yellow}  Seluruh trafik tetap lewat IP VPS. Kirim output 'warp doctor' ke admin.${neutral}"
-        return 1
-    fi
-
-    date +%s >"$UP_FILE"
-    echo "on" >"$HEALTH_FILE" 2>/dev/null || true
-    enable_guard
-
-    echo -e "${green}✓ WARP AKTIF. Seluruh trafik keluar lewat Cloudflare (warp=on).${neutral}"
-    local eip
-    eip=$(warp_egress_ip)
-    [ -n "$eip" ] || eip="via WARP"
-    echo -e "${gray}  Egress      : ${eip}${neutral}"
-    if [ "$force" = 0 ]; then
-        echo ""
-        echo -e "${yellow}═══ PENTING ═══${neutral}"
-        echo -e "${yellow}Pastikan SSH-mu masih hidup, lalu jalankan:${neutral} ${white}warp confirm${neutral}"
-        echo -e "${gray}Bila tidak dikonfirmasi dalam ${DEADMAN_TIMEOUT} detik, WARP dimatikan otomatis${neutral}"
-        echo -e "${gray}supaya server tidak terkunci.${neutral}"
-    fi
-    return 0
+    # wg-quick sengaja tidak di-enable saat boot; watchdog yang menyalakan
+    # tunnel setelah lolos probe agar trafik client fail-open sejak awal boot.
+    systemctl disable wg-quick@warp >/dev/null 2>&1 || true
+    systemctl enable warp-watchdog.timer >/dev/null 2>&1 || true
+    systemctl restart warp-watchdog.timer >/dev/null 2>&1 || systemctl start warp-watchdog.timer >/dev/null 2>&1 || true
 }
 
-cmd_confirm() {
+disable_watchdog() {
+    systemctl stop warp-watchdog.timer warp-watchdog.service >/dev/null 2>&1 || true
+    systemctl disable warp-watchdog.timer >/dev/null 2>&1 || true
+}
+
+cmd_on() {
     require_root
-    if ! is_enabled; then
-        echo -e "${red}WARP sedang nonaktif.${neutral}"
-        return 1
+    is_installed || { echo -e "${red}WARP belum terpasang. Jalankan: warp install${neutral}"; return 1; }
+
+    if is_enabled && tunnel_running && probe_warp 1; then
+        enable_watchdog
+        echo -e "${green}WARP sudah aktif dan tunnel sehat.${neutral}"
+        return 0
     fi
-    if ! is_connected; then
-        echo -e "${red}Tunnel belum tersambung; konfirmasi ditolak.${neutral}"
-        return 1
+
+    touch "$ENABLED_FLAG"
+    rm -f "$STRIKE_FILE" "$BACKOFF_FILE" "$PROBE_FLAG"
+    if try_bring_up; then
+        enable_watchdog
+        echo -e "${green}✓ WARP AKTIF. Trafik client VPN sekarang keluar melalui Cloudflare WARP.${neutral}"
+        return 0
     fi
-    apply_reply_routing
-    apply_nft_holes || true
-    if ! verify_inbound; then
-        echo -e "${red}Jalur balik SSH belum aman; konfirmasi ditolak. Jalankan: warp doctor${neutral}"
-        return 1
-    fi
-    mkdir -p "$STATE_DIR"
-    date +%s >"$CONFIRMED_FILE"
-    cancel_deadman
-    echo -e "${green}✓ Dikonfirmasi. WARP tetap aktif dan akan dipantau otomatis.${neutral}"
-    return 0
+
+    rm -f "$ENABLED_FLAG"
+    disable_watchdog
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    echo -e "${red}✗ Gagal terhubung ke WARP. Semua endpoint gagal dihubungi.${neutral}"
+    echo -e "${yellow}  Status tetap NONAKTIF; trafik client tidak diubah (langsung lewat IP VPS).${neutral}"
+    echo -e "${gray}  Detail percobaan: ${WARP_LOG}${neutral}"
+    return 1
 }
 
 cmd_off() {
     require_root
-    mark_disabled
-    cancel_deadman
-    force_teardown
-    disable_guard
-    log "dimatikan manual"
-    echo -e "${green}✓ WARP NONAKTIF. Seluruh trafik kembali lewat IP VPS.${neutral}"
+    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
+    disable_watchdog
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    systemctl disable wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    echo -e "${green}✓ WARP NONAKTIF. Trafik client VPN kembali langsung melalui IP VPS.${neutral}"
     return 0
 }
 
@@ -771,183 +893,174 @@ cmd_reconnect() {
     fi
 
     echo -e "${yellow}Menyambung ulang WARP...${neutral}"
-    disconnect_tunnel
-    remove_nft_holes
-    clear_backoff
-    rm -f "$STRIKE_FILE"
-    apply_reply_routing
+    disable_watchdog
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    rm -f "$STRIKE_FILE" "$BACKOFF_FILE" "$PROBE_FLAG" "$RX_STATE" "$GRACE_FILE"
 
-    if connect_tunnel; then
-        apply_reply_routing
-        apply_nft_holes || true
-        local ps
-        ps=$(probe_state)
-        echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
-        if [ "$ps" = "on" ] && verify_inbound; then
-            date +%s >"$UP_FILE"
-            enable_guard
-            log "reconnect ok"
-            echo -e "${green}✓ WARP tersambung ulang.${neutral}"
-            return 0
-        fi
+    if try_bring_up; then
+        enable_watchdog
+        echo -e "${green}✓ WARP berhasil disambung ulang.${neutral}"
+        return 0
     fi
 
-    log "reconnect gagal"
-    force_teardown
-    record_failure
-    enable_guard
-    echo -e "${red}✗ Gagal menyambung ulang; seluruh trafik sementara lewat IP VPS.${neutral}"
-    echo -e "${gray}  Guard akan mencoba lagi otomatis.${neutral}"
+    # Fail-open: biarkan OFF sementara, flag tetap ON agar watchdog mencoba lagi
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    record_bringup_failure
+    enable_watchdog
+    echo -e "${red}✗ Gagal menyambung ulang. Trafik client sementara langsung lewat IP VPS (fail-open).${neutral}"
+    echo -e "${yellow}  Watchdog akan mencoba menyambung lagi secara otomatis.${neutral}"
     return 1
 }
 
-# ---------- Guard loop ----------
-cmd_guard() {
+# ---------- Watchdog ----------
+cmd_watchdog() {
     [ "$(id -u)" -eq 0 ] || exit 0
     is_enabled || exit 0
     is_installed || exit 0
+    command -v wg >/dev/null 2>&1 || exit 0
 
-    # WARP aktif tanpa konfirmasi = berisiko mengunci SSH. Pastikan selalu ada
-    # hitung mundur (misalnya setelah server reboot).
-    if ! is_confirmed && ! deadman_pending; then
-        schedule_deadman
-        log "deadman dipasang ulang (WARP belum dikonfirmasi)"
+    # Lewati bila operasi bring-up lain sedang berjalan (kecuali flag basi)
+    if [ -f "$PROBE_FLAG" ]; then
+        local flag_age
+        flag_age=$(( $(date +%s) - $(stat -c %Y "$PROBE_FLAG" 2>/dev/null || echo 0) ))
+        [ "$flag_age" -lt 240 ] && exit 0
+        rm -f "$PROBE_FLAG"
     fi
 
-    if ! svc_active; then
-        systemctl start "$SVC_UNIT" >/dev/null 2>&1 || true
+    # Masa tenggang setelah tunnel baru menyala (beri waktu handshake stabil)
+    if [ -f "$GRACE_FILE" ]; then
+        local g_age
+        g_age=$(( $(date +%s) - $(cat "$GRACE_FILE" 2>/dev/null || echo 0) ))
+        [ "$g_age" -lt 30 ] && exit 0
     fi
 
-    if is_connected; then
-        # Daemon bisa menulis ulang tabel nftables kapan saja; pasang ulang.
-        apply_reply_routing
-        apply_nft_holes || true
-
-        # Probe kesehatan tidak perlu tiap putaran.
-        local tick
-        tick=$(cat "$TICK_FILE" 2>/dev/null || echo 0)
-        [[ "$tick" =~ ^[0-9]+$ ]] || tick=0
-        tick=$((tick + 1))
-        echo "$tick" >"$TICK_FILE" 2>/dev/null || true
-        if [ "$((tick % GUARD_PROBE_EVERY))" -ne 0 ]; then
-            exit 0
+    if ! tunnel_running; then
+        bringup_allowed || exit 0
+        if ! try_bring_up >/dev/null 2>&1; then
+            record_bringup_failure
         fi
-
-        local ps
-        ps=$(probe_state)
-        echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
-
-        if [ "$ps" = "on" ] && verify_inbound; then
-            rm -f "$STRIKE_FILE"
-            [ -f "$UP_FILE" ] || date +%s >"$UP_FILE"
-            if [ -f "$BACKOFF_FILE" ]; then
-                local up_age
-                up_age=$(( $(date +%s) - $(cat "$UP_FILE" 2>/dev/null || echo 0) ))
-                if [ "$up_age" -ge 900 ]; then
-                    clear_backoff
-                    log "tunnel stabil 15 menit; riwayat backoff dihapus"
-                fi
-            fi
-            exit 0
-        fi
-
-        local n
-        n=$(cat "$STRIKE_FILE" 2>/dev/null || echo 0)
-        [[ "$n" =~ ^[0-9]+$ ]] || n=0
-        n=$((n + 1))
-        if [ "$n" -lt 2 ]; then
-            echo "$n" >"$STRIKE_FILE"
-            log "tunnel tidak sehat (${n}/2)"
-            exit 0
-        fi
-
-        log "tunnel tidak sehat -> fail-open (seluruh trafik kembali ke IP VPS)"
-        rm -f "$STRIKE_FILE"
-        force_teardown
-        record_failure
         exit 0
     fi
 
-    # Tidak tersambung
-    remove_nft_holes
-    nft_stale_cleanup
-    remove_reply_routing
-
-    is_confirmed || exit 0
-    backoff_waiting && exit 0
-
-    if connect_tunnel; then
-        apply_reply_routing
-        apply_nft_holes || true
-        local ps
-        ps=$(probe_state)
-        echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
-        if [ "$ps" = "on" ] && verify_inbound; then
-            date +%s >"$UP_FILE"
-            log "tunnel tersambung kembali"
-            exit 0
+    if tunnel_healthy; then
+        rm -f "$STRIKE_FILE"
+        # Riwayat backoff baru dihapus setelah tunnel terbukti stabil 15 menit.
+        # Kalau dihapus setiap kali connect, tunnel yang selalu mati ~1 menit
+        # akan terus dicoba ulang tiap 30 detik dan client putus berulang.
+        if [ -f "$BACKOFF_FILE" ]; then
+            local up_age
+            up_age=$(( $(date +%s) - $(cat "$UP_FILE" 2>/dev/null || echo 0) ))
+            if [ "$up_age" -ge 900 ]; then
+                rm -f "$BACKOFF_FILE"
+                warp_log "tunnel stabil 15 menit; riwayat backoff dihapus"
+            fi
         fi
-        force_teardown
+        if ! routing_installed; then
+            warp_log "routing hilang -> pasang ulang"
+            route_up || route_down
+        elif cgroup_rules_stale; then
+            cgroup_rules_apply || true
+        fi
+        exit 0
     fi
-    record_failure
+
+    # Tunnel ada tapi tidak ada trafik masuk/probe gagal.
+    # Butuh 2 kali gagal berturut-turut (~20 detik) sebelum fail-open,
+    # agar probe yang meleset sesaat tidak memutus client.
+    local n
+    n=$(cat "$STRIKE_FILE" 2>/dev/null || echo 0)
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    n=$((n + 1))
+    if [ "$n" -lt 2 ]; then
+        echo "$n" >"$STRIKE_FILE"
+        warp_log "tunnel tidak sehat (${n}/2)"
+        exit 0
+    fi
+
+    warp_log "tunnel mati -> fail-open (trafik client kembali ke IP VPS)"
+    rm -f "$STRIKE_FILE"
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    route_down
+    record_bringup_failure
     exit 0
 }
 
 # ---------- Status / Info ----------
+handshake_info() {
+    local hs now age
+    hs=$(wg show "$WARP_IFACE" latest-handshakes 2>/dev/null | awk 'NR==1{print $2}')
+    if [ -z "$hs" ] || [ "$hs" = "0" ]; then
+        echo "belum ada"
+        return
+    fi
+    now=$(date +%s)
+    age=$((now - hs))
+    if [ "$age" -lt 0 ]; then age=0; fi
+    echo "${age} detik lalu"
+}
+
+direct_ip() {
+    curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || echo "-"
+}
+
+warp_egress_ip() {
+    curl -4 -fsS --connect-timeout 3 --max-time 6 https://1.1.1.1/cdn-cgi/trace 2>/dev/null \
+        | awk -F= '$1=="ip"{print $2; exit}'
+}
+
 cmd_status() {
-    local toggle svc st proto egress dip guard confirm
+    load_ids
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
-    echo -e "${green}                 STATUS CLOUDFLARE WARP                   ${neutral}"
+    echo -e "${green}                    STATUS CLOUDFLARE WARP               ${neutral}"
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
 
     if ! is_installed; then
-        echo -e "  Status        : ${red}Belum terpasang${neutral}"
-        echo -e "  Jalankan      : ${yellow}warp install${neutral}"
+        echo -e "  Status       : ${red}Belum terpasang${neutral}"
+        echo -e "  Jalankan     : ${yellow}warp install${neutral}"
         echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
         return 0
     fi
 
+    local toggle svc iface hs ep local_ip egress routed
     if is_enabled; then toggle="${green}ON${neutral}"; else toggle="${red}OFF${neutral}"; fi
-    svc=$(systemctl is-active "$SVC_UNIT" 2>/dev/null | head -1); [ -n "$svc" ] || svc="inactive"
-    st=$(status_line)
-    proto=$(setting_get "warp tunnel protocol")
-    [ -n "$proto" ] || proto=$(setting_get "protocol")
-    [ -n "$proto" ] || proto="MASQUE (default)"
-    if guard=$(systemctl is-active warp-guard.timer 2>/dev/null | head -1) && [ "$guard" = "active" ]; then
-        guard="${green}aktif${neutral}"
-    else
-        guard="${red}tidak aktif${neutral}"
-    fi
-    if is_confirmed; then confirm="${green}sudah${neutral}"; else confirm="${red}belum${neutral}"; fi
+    svc=$(systemctl is-active wg-quick@warp 2>/dev/null | head -1)
+    [ -n "$svc" ] || svc="inactive"
+    if tunnel_running; then iface="${green}UP${neutral}"; else iface="${red}DOWN${neutral}"; fi
+    if routing_installed; then routed="${green}aktif${neutral}"; else routed="${red}tidak aktif${neutral}"; fi
+    hs=$(handshake_info)
+    ep=$(get_endpoint)
+    local_ip=$(direct_ip)
 
     echo -e "  Toggle WARP   : ${toggle}"
-    echo -e "  Daemon        : ${svc}"
-    echo -e "  Koneksi       : ${st}"
-    echo -e "  Protokol      : ${proto}"
-    echo -e "  Guard 10s     : ${guard}"
-    echo -e "  Konfirmasi    : ${confirm}"
+    echo -e "  Service       : ${svc}"
+    echo -e "  Interface     : ${iface}"
+    echo -e "  Routing client: ${routed}"
+    echo -e "  Endpoint      : ${ep}"
+    if [ -n "$local_ip" ] && [ "$local_ip" != "-" ]; then
+        echo -e "  IP VPS        : ${local_ip}"
+    fi
 
-    dip=$(direct_ip)
-    [ -n "$dip" ] && [ "$dip" != "-" ] && echo -e "  IP VPS        : ${dip}"
-
-    if is_connected; then
-        local ps
-        ps=$(probe_state)
-        case "$ps" in
-            on)   local eip
-                  eip=$(warp_egress_ip)
-                  [ -n "$eip" ] || eip="via WARP"
-                  echo -e "  Tunnel        : ${green}SEHAT (warp=on)${neutral}"
-                  echo -e "  Egress        : ${green}${eip}${neutral}" ;;
-            off)  echo -e "  Tunnel        : ${red}tidak dipakai - trafik masih keluar dari IP VPS${neutral}" ;;
-            *)    echo -e "  Tunnel        : ${red}TIDAK ADA BALASAN (fail-open)${neutral}" ;;
-        esac
+    if tunnel_running; then
+        if probe_warp 1; then
+            egress=$(warp_egress_ip)
+            echo -e "  Tunnel        : ${green}SEHAT (warp=on)${neutral}"
+            echo -e "  Egress client : ${green}${egress:-via WARP}${neutral}"
+            echo -e "  Handshake     : ${hs}"
+        else
+            echo -e "  Tunnel        : ${red}TIDAK SEHAT (fail-open -> trafik langsung ke IP VPS)${neutral}"
+            echo -e "  Handshake     : ${hs}"
+            if tunnel_oneway; then
+                echo -e "  Peringatan    : ${red}tunnel satu arah - data dikirim tapi tidak dibalas Cloudflare${neutral}"
+            fi
+        fi
     else
         echo -e "  Tunnel        : ${gray}tidak aktif${neutral}"
         if is_enabled; then
-            echo -e "  Mode          : ${yellow}fail-open - seluruh trafik lewat IP VPS${neutral}"
+            echo -e "  Mode          : ${yellow}fail-open - trafik client langsung lewat IP VPS${neutral}"
         fi
-        if [ -f "$BACKOFF_FILE" ]; then
+        if is_enabled && [ -f "$BACKOFF_FILE" ]; then
             local nx left nfail
             nx=$(awk '{print $1+0}' "$BACKOFF_FILE" 2>/dev/null)
             nfail=$(awk '{print $2+0}' "$BACKOFF_FILE" 2>/dev/null)
@@ -958,17 +1071,21 @@ cmd_status() {
         fi
     fi
 
-    if is_enabled && deadman_pending; then
-        echo -e "  ${yellow}Peringatan   : WARP dimatikan otomatis bila belum dikonfirmasi.${neutral}"
-        echo -e "  ${yellow}              Jalankan: warp confirm${neutral}"
-    fi
-
     echo ""
-    echo -e "  ${white}Cakupan:${neutral}"
-    echo -e "   ${green}✓${neutral} Seluruh trafik keluar server (apt, bot, panel, Xray)"
-    echo -e "   ${green}✓${neutral} Trafik client VPN (Xray/OpenVPN/SSH/UDP) ikut keluar via WARP"
-    echo -e "   ${yellow}!${neutral} Balasan koneksi masuk tetap lewat IP VPS (wajib, agar layanan bisa diakses)"
-    echo -e "   ${yellow}!${neutral} Bila tunnel mati, semua trafik otomatis kembali ke IP VPS (fail-open)"
+    echo -e "  ${white}Cakupan routing:${neutral}"
+    if [ -n "$XRAY_UID" ]; then
+        echo -e "   ${green}✓${neutral} Xray (VMess/VLESS/Trojan/Shadowsocks) - uid www-data ${XRAY_UID}"
+    else
+        echo -e "   ${red}✗${neutral} User www-data tidak ditemukan"
+    fi
+    echo -e "   ${green}✓${neutral} OpenVPN - trafik forward 10.8.0.0/24 & 20.8.0.0/24"
+    if cgroup_supported; then
+        echo -e "   ${green}✓${neutral} SSH/dropbear tunnel, badvpn, udp-custom (nft cgroup v2)"
+    else
+        echo -e "   ${yellow}!${neutral} SSH tunnel/badvpn/udp-custom: nft/cgroup v2 tidak tersedia (tidak lewat WARP)"
+    fi
+    echo -e "  ${gray}Catatan: trafik server sendiri (apt, bot telegram, acme) selalu lewat IP VPS.${neutral}"
+    echo -e "  ${gray}Fail-open: bila tunnel mati, trafik client otomatis kembali ke IP VPS.${neutral}"
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
 }
 
@@ -978,101 +1095,77 @@ cmd_info() {
         return 1
     fi
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
-    echo -e "${green}                  INFO KLIEN WARP                        ${neutral}"
+    echo -e "${green}                  INFO AKUN & ENDPOINT WARP              ${neutral}"
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
-    local pkgver
-    pkgver=$(dpkg-query -W -f='${Version}' cloudflare-mesh 2>/dev/null)
-    [ -n "$pkgver" ] || pkgver=$(dpkg-query -W -f='${Version}' cloudflare-warp 2>/dev/null)
-    echo -e "  Paket         : ${pkgver:-?}"
-    local proto mode
-    proto=$(setting_get "warp tunnel protocol")
-    [ -n "$proto" ] || proto=$(setting_get "protocol")
-    mode=$(setting_get "mode")
-    echo -e "  Protokol      : ${proto:-?}"
-    echo -e "  Mode          : ${mode:-?}"
-    echo ""
-    warp-cli --accept-tos registration show 2>/dev/null | sed 's/^/  /'
+    echo -e "  File konfigurasi : ${WG_CONF}"
+    echo -e "  File akun wgcf   : ${WG_ACCOUNT}"
+    echo -e "  Endpoint aktif   : $(get_endpoint)"
+    if [ -f "$ENDPOINT_FILE" ]; then
+        echo -e "  Endpoint terpilih: $(cat "$ENDPOINT_FILE")"
+    fi
+    grep -E '^[[:space:]]*Address[[:space:]]*=' "$WG_CONF" | sed 's/^/  /'
+    echo -e "  ${gray}File akun        : ${WG_ACCOUNT}${neutral}"
+    echo -e "  ${gray}Binary wgcf      : ${WGCF}${neutral}"
     echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
 }
 
+# ---------- Diagnostik / Reset ----------
 cmd_doctor() {
-    local iface table
-    iface=$(warp_iface)
-    table=$(ip -4 rule show 2>/dev/null | sed -n 's/.*lookup \([0-9]\{4,\}\).*/\1/p' | head -1)
-    [ -n "$table" ] || table="$WARP_TABLE_FALLBACK"
-
-    echo -e "${white}=== DIAGNOSTIK WARP (warp-cli) ===${neutral}"
+    local iface nft_en nft_ac
+    iface=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+    nft_en=$(systemctl is-enabled nftables.service 2>/dev/null || true); [ -n "$nft_en" ] || nft_en="-"
+    nft_ac=$(systemctl is-active nftables.service 2>/dev/null || true); [ -n "$nft_ac" ] || nft_ac="-"
+    echo -e "${white}=== DIAGNOSTIK WARP ===${neutral}"
     echo "toggle           : $(is_enabled && echo ON || echo OFF)"
-    echo "terpasang        : $(is_installed && echo yes || echo no)"
-    echo "daemon           : $(systemctl is-active "$SVC_UNIT" 2>/dev/null || echo -)"
-    echo "koneksi          : $(status_line)"
-    echo "probe            : $(probe_state)"
-    echo "iface WARP       : ${iface}"
-    echo "iface default    : $(default_iface)"
-    echo "nft cloudflare   : $(nft list table inet cloudflare-warp >/dev/null 2>&1 && echo ada || echo tidak)"
-    echo "lubang inbound   : $(nft list chain inet cloudflare-warp input 2>/dev/null | grep -c scvpn-inbound)"
-    echo "lubang balasan   : $(nft list chain inet cloudflare-warp output 2>/dev/null | grep -c scvpn-reply)"
-    echo "mark balasan     : $(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c "$REPLY_MARK")"
-    echo "verifikasi balik : $(is_connected && verify_inbound && echo OK || echo GAGAL)"
-    echo "konfirmasi       : $(is_confirmed && echo sudah || echo belum)"
-    echo "deadman          : $(deadman_pending && echo menunggu || echo tidak)"
+    echo "installed        : $(is_installed && echo yes || echo no)"
+    echo "iface default    : ${iface:-?}"
+    echo "endpoint         : $(get_endpoint)"
+    echo "handshake        : $(handshake_info)"
+    echo "rx / tx          : $(wg show "$WARP_IFACE" transfer 2>/dev/null | awk 'NR==1{print $2" / "$3}')"
+    echo "tunnel satu arah : $(tunnel_oneway && echo YA || echo tidak)"
+    echo "routing client   : $(routing_installed && echo aktif || echo tidak)"
+    echo "cgroup support   : $(cgroup_supported && echo yes || echo no)"
+    echo "nft scvpn_warp   : $(nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && echo ada || echo tidak)"
+    echo "nftables.service : ${nft_en} / ${nft_ac}"
     echo "rp_filter all    : $(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo -)"
     echo "ip_forward       : $(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo -)"
     echo ""
     echo "--- ip rule ---"
     ip rule show 2>/dev/null
-    echo "--- route table $table (5 baris) ---"
-    ip -4 route show table "$table" 2>/dev/null | head -5
+    echo "--- route table $WARP_TABLE ---"
+    ip -4 route show table "$WARP_TABLE" 2>/dev/null || true
+    echo "--- route table $PROBE_TABLE ---"
+    ip -4 route show table "$PROBE_TABLE" 2>/dev/null || true
     echo "--- mangle OUTPUT ---"
     iptables -t mangle -S OUTPUT 2>/dev/null || true
-    echo "--- nat POSTROUTING (WARP) ---"
-    iptables -t nat -S POSTROUTING 2>/dev/null | grep -i "$iface" || echo "(tidak ada)"
-    echo "--- nft cloudflare-warp (input/output, 25 baris) ---"
-    nft list table inet cloudflare-warp 2>/dev/null | head -25 || echo "(tidak ada)"
-    echo "--- warp stats (20) ---"
-    warp-cli --accept-tos stats 2>/dev/null | head -20 || echo "(tidak ada)"
-    echo "--- journal $SVC (15) ---"
-    journalctl -u "$SVC_UNIT" --no-pager -n 15 2>/dev/null || true
+    echo "--- mangle PREROUTING ---"
+    iptables -t mangle -S PREROUTING 2>/dev/null || true
+    echo "--- nat POSTROUTING ---"
+    iptables -t nat -S POSTROUTING 2>/dev/null || true
+    echo "--- nat PREROUTING ---"
+    iptables -t nat -S PREROUTING 2>/dev/null || true
+    echo "--- wg show $WARP_IFACE ---"
+    wg show "$WARP_IFACE" 2>/dev/null || echo "(tidak ada)"
+    echo "--- journal wg-quick@warp (15) ---"
+    journalctl -u wg-quick@warp --no-pager -n 15 2>/dev/null || true
     echo "--- log WARP (15) ---"
     tail -n 15 "$WARP_LOG" 2>/dev/null || echo "(kosong)"
-}
-
-cmd_proto() {
-    require_root
-    is_installed || { echo -e "${red}WARP belum terpasang.${neutral}"; return 1; }
-    local p="${1:-}"
-    case "$p" in
-        masque|MASQUE) p="MASQUE" ;;
-        wireguard|wg|WireGuard) p="WireGuard" ;;
-        *) echo -e "${yellow}Gunakan: warp proto masque|wireguard${neutral}"; return 1 ;;
-    esac
-    warp-cli --accept-tos tunnel protocol set "$p" >/dev/null 2>&1 || \
-        { echo -e "${red}Gagal mengubah protokol.${neutral}"; return 1; }
-    echo -e "${green}✓ Protokol WARP: ${p}${neutral}"
-    if is_enabled; then
-        echo -e "${gray}Menyambung ulang agar protokol baru dipakai...${neutral}"
-        cmd_reconnect
-    fi
-    return 0
 }
 
 cmd_reset() {
     require_root
     local iface net
-    echo -e "${yellow}Membersihkan semua state WARP...${neutral}"
-    cancel_deadman
-    disconnect_tunnel
-    remove_nft_holes
-    nft_stale_cleanup
-    remove_reply_routing
-    disable_guard
-    mark_disabled
-    restore_dns
-    log "reset manual dari CLI"
+    echo -e "${yellow}Membersihkan semua rule/routing WARP...${neutral}"
+    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
+    disable_watchdog
+    systemctl stop wg-quick@warp >/dev/null 2>&1 || true
+    systemctl disable wg-quick@warp >/dev/null 2>&1 || true
+    systemctl reset-failed wg-quick@warp >/dev/null 2>&1 || true
+    route_down
 
     # Pastikan NAT panel (OpenVPN + DNS) tetap ada setelah pembersihan
-    iface=$(default_iface)
-    if [ -n "$iface" ] && have iptables; then
+    iface=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+    if [ -n "$iface" ] && command -v iptables >/dev/null 2>&1; then
         for net in $OPENVPN_NETS; do
             iptables -t nat -C POSTROUTING -s "$net" -o "$iface" -j MASQUERADE 2>/dev/null || \
                 iptables -t nat -A POSTROUTING -s "$net" -o "$iface" -j MASQUERADE
@@ -1084,34 +1177,33 @@ cmd_reset() {
         fi
     fi
 
-    echo -e "${green}✓ Bersih. Seluruh trafik kembali lewat IP VPS.${neutral}"
+    warp_log "reset manual dari CLI"
+    echo -e "${green}✓ Semua routing WARP dibersihkan. Trafik client kembali langsung lewat IP VPS.${neutral}"
     echo -e "${gray}  NAT panel (OpenVPN 10.8/20.8 + DNS) sudah dipastikan ada.${neutral}"
 }
 
+# ---------- Uninstall ----------
 cmd_uninstall() {
     require_root
     cmd_off >/dev/null 2>&1 || true
-    cancel_deadman
-
-    rm -f "$GUARD_SERVICE" "$GUARD_TIMER"
-    rm -rf "$STATE_DIR"
+    rm -f "$WATCHDOG_SERVICE" "$WATCHDOG_TIMER" "$WG_OVERRIDE_FILE"
+    rmdir "$WG_OVERRIDE_DIR" 2>/dev/null || true
     systemctl daemon-reload >/dev/null 2>&1 || true
 
-    purge_legacy
+    # Hapus rule OUTPUT & state yang mungkin masih tersisa
+    rm -f "$CG_SIG_FILE" "$RPF_STATE" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
 
+    rm -f "$WG_CONF" "$WG_PROFILE" "$WG_ACCOUNT" "$ENDPOINT_FILE" "$ENABLED_FLAG" "$PROBE_FLAG"
+    rm -f "$WGCF"
+
+    # Simpan rules bersih bila iptables-persistent dipakai
     if [ -d /etc/iptables ]; then
         iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
-        if have ip6tables-save && [ -f /etc/iptables/rules.v6 ]; then
+        if command -v ip6tables-save >/dev/null 2>&1 && [ -f /etc/iptables/rules.v6 ]; then
             ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true
         fi
     fi
-
-    systemctl disable "$SVC_UNIT" >/dev/null 2>&1 || true
-    systemctl stop "$SVC_UNIT" >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get remove -y cloudflare-mesh cloudflare-warp >/dev/null 2>&1 || true
-    rm -f "$REPO_LIST" "$REPO_KEYRING"
-
-    echo -e "${green}✓ Komponen WARP (warp-cli) berhasil dihapus.${neutral}"
+    echo -e "${green}✓ Komponen WARP berhasil dihapus.${neutral}"
 }
 
 # ---------- Menu ----------
@@ -1119,15 +1211,11 @@ cmd_menu() {
     while true; do
         clear 2>/dev/null || true
         echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
-        echo -e "${green}         CLOUDFLARE WARP - SEMUA TRAFIK (warp-cli)        ${neutral}"
+        echo -e "${green}              CLOUDFLARE WARP - CLIENT VPN               ${neutral}"
         echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
         if is_installed; then
-            if is_enabled && is_connected && [ "$(health_cached)" = "on" ]; then
-                if deadman_pending; then
-                    echo -e "  Status : ${yellow}AKTIF - BELUM DIKONFIRMASI${neutral}"
-                else
-                    echo -e "  Status : ${green}AKTIF${neutral}"
-                fi
+            if is_enabled && tunnel_running && probe_warp 1; then
+                echo -e "  Status : ${green}AKTIF${neutral}"
             elif is_enabled; then
                 echo -e "  Status : ${yellow}ON (tunnel tidak sehat / fail-open)${neutral}"
             else
@@ -1138,15 +1226,13 @@ cmd_menu() {
         fi
         echo -e "${blue}────────────────────────────────────────────────────────${neutral}"
         echo -e "  ${green}[1]${neutral} Status Detail"
-        echo -e "  ${green}[2]${neutral} Aktifkan WARP (uji ${DEADMAN_TIMEOUT} detik)"
+        echo -e "  ${green}[2]${neutral} Aktifkan WARP"
         echo -e "  ${green}[3]${neutral} Matikan WARP"
         echo -e "  ${green}[4]${neutral} Reconnect WARP"
-        echo -e "  ${green}[5]${neutral} Konfirmasi (setelah SSH aman)"
-        echo -e "  ${green}[6]${neutral} Info klien & akun"
-        echo -e "  ${green}[7]${neutral} Install / Perbaiki"
-        echo -e "  ${green}[8]${neutral} Ganti protokol (MASQUE / WireGuard)"
-        echo -e "  ${green}[9]${neutral} Diagnostik (doctor)"
-        echo -e "  ${red}[10]${neutral} Reset paksa (bersihkan routing + pulihkan NAT)"
+        echo -e "  ${green}[5]${neutral} Info Akun & Endpoint"
+        echo -e "  ${green}[6]${neutral} Install / Perbaiki WARP"
+        echo -e "  ${green}[7]${neutral} Diagnostik (doctor)"
+        echo -e "  ${red}[8]${neutral} Reset paksa (bersihkan routing + pulihkan NAT)"
         echo -e "  ${red}[x]${neutral} Kembali"
         echo -e "${blue}════════════════════════════════════════════════════════${neutral}"
         echo -ne "  Pilih menu: "
@@ -1156,21 +1242,10 @@ cmd_menu() {
             2) cmd_on; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
             3) cmd_off; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
             4) cmd_reconnect; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
-            5) cmd_confirm; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
-            6) cmd_info; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
-            7) cmd_install; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
-            8)
-                echo -e "  ${green}[1]${neutral} MASQUE (UDP 443, disarankan)"
-                echo -e "  ${green}[2]${neutral} WireGuard (UDP 2408)"
-                echo -ne "  Pilih: "; read -r pr
-                case "$pr" in
-                    1) cmd_proto masque ;;
-                    2) cmd_proto wireguard ;;
-                esac
-                read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo ""
-                ;;
-            9) cmd_doctor; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
-            10) cmd_reset; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
+            5) cmd_info; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
+            6) cmd_install; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
+            7) cmd_doctor; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
+            8) cmd_reset; read -n 1 -s -r -p "  Tekan tombol apapun untuk kembali"; echo "" ;;
             x|X) return 0 ;;
             *) echo -e "  ${red}Pilihan tidak valid.${neutral}"; sleep 1 ;;
         esac
@@ -1179,35 +1254,32 @@ cmd_menu() {
 
 cmd_help() {
     echo -e "${white}Penggunaan: warp <perintah>${neutral}"
-    echo -e "  install            Pasang klien resmi Cloudflare (default OFF)"
-    echo -e "  on [--force]       Aktifkan WARP: seluruh trafik lewat Cloudflare"
-    echo -e "  confirm            Konfirmasi bahwa SSH masih hidup (batalkan deadman)"
-    echo -e "  off                Matikan WARP (trafik kembali lewat IP VPS)"
-    echo -e "  reconnect          Sambung ulang tunnel"
-    echo -e "  status             Status lengkap"
-    echo -e "  doctor             Diagnostik routing/nftables (kirim ke admin bila bermasalah)"
-    echo -e "  info               Info paket, mode & akun"
-    echo -e "  proto masque|wireguard  Ganti protokol tunnel"
-    echo -e "  reset              Bersihkan semua state + pulihkan NAT panel (darurat)"
-    echo -e "  menu               Menu interaktif"
-    echo -e "  uninstall          Hapus komponen WARP + paket Cloudflare"
+    echo -e "  install     Pasang dependensi, daftar akun WARP, buat konfigurasi (default OFF)"
+    echo -e "  on          Aktifkan WARP (trafik client VPN lewat WARP)"
+    echo -e "  off         Matikan WARP (trafik kembali lewat IP VPS)"
+    echo -e "  reconnect   Sambung ulang tunnel WARP"
+    echo -e "  status      Tampilkan status WARP"
+    echo -e "  doctor      Diagnostik rule/routing WARP (kirim ke admin bila bermasalah)"
+    echo -e "  reset       Bersihkan semua rule WARP + pulihkan NAT panel (darurat)"
+    echo -e "  info        Info akun & endpoint WARP"
+    echo -e "  menu        Menu interaktif"
+    echo -e "  uninstall   Hapus komponen WARP"
 }
 
 case "${1:-menu}" in
     install)     cmd_install ;;
-    on)          cmd_on "${2:-}" ;;
-    confirm)     cmd_confirm ;;
+    on)          cmd_on ;;
     off)         cmd_off ;;
     reconnect)   cmd_reconnect ;;
     status)      cmd_status ;;
     doctor)      cmd_doctor ;;
-    info)        cmd_info ;;
-    proto)       cmd_proto "${2:-}" ;;
     reset)       cmd_reset ;;
+    info)        cmd_info ;;
     menu)        cmd_menu ;;
     help|-h|--help) cmd_help ;;
-    guard)       cmd_guard ;;
-    deadman)     cmd_deadman ;;
+    route-up)    route_up ;;
+    route-down)  route_down ;;
+    watchdog)    cmd_watchdog ;;
     uninstall)   cmd_uninstall ;;
     *)           cmd_help; exit 1 ;;
 esac

@@ -212,15 +212,6 @@ else
     log_error "Gagal memperbarui menussh"
 fi
 
-# Update WARP
-log_action "Mengunduh dan memperbarui file warp..."
-if curl -fsSL -o /usr/bin/warp "${GITHUB_BASE}/project/warp"; then
-    chmod +x /usr/bin/warp
-    log_action "✓ warp berhasil diperbarui"
-else
-    log_error "Gagal memperbarui warp"
-fi
-
 
 # Array file yang diupdate
 
@@ -245,7 +236,6 @@ declare -A updated_files=(
     ["/usr/bin/menutrojan"]="menutrojan"
     ["/usr/bin/menushadowsocks"]="menushadowsocks"
     ["/usr/bin/menussh"]="menussh"
-    ["/usr/bin/warp"]="warp"
 )
 
 for file in "${!updated_files[@]}"; do

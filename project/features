@@ -643,11 +643,10 @@ display_features() {
         echo -e "${neutral}${green} [7]${neutral} Ubah Domain Server"
         echo -e "${neutral}${green} [8]${neutral} Ubah Banner Server"
         echo -e "${neutral}${green} [15]${neutral} Kelola Hostname Bertingkat"
-        echo -e "${neutral}${green} [16]${neutral} WARP (Cloudflare)"
         echo -e "${neutral}                 ${red} [x]${neutral} Keluar dari Menu Sistem & Fitur${neutral}"
         echo -e "${orange}╚═══════════════════════════════════════════════════════════════════════╝${neutral}"
         echo -e ""
-        echo -ne "   ${green}Pilih menu [1-16] atau ketik 'x' untuk keluar: ${neutral}"
+        echo -ne "   ${green}Pilih menu [1-15] atau ketik 'x' untuk keluar: ${neutral}"
         read menu
         case $menu in
             1) running ;;
@@ -659,14 +658,6 @@ display_features() {
             7) change_domain ;;
             8) nano /etc/gerhanatunnel.txt; clear ;;
             15) manage_hostnames ;;
-           16)
-                if command -v warp >/dev/null 2>&1; then
-                    warp menu
-                else
-                    echo -e "${red}Script WARP tidak ditemukan. Jalankan update atau unduh ulang panel.${neutral}"
-                    sleep 2
-                fi
-                ;;
             9) echo -e "${red}PERINGATAN:${neutral} Fitur ini masih ${yellow}eksperimental${neutral}. Bisa menyebabkan kerusakan sistem panel VPN."; read -p " Lanjutkan pembaruan Dropbear? (y/n): " ans; [[ ! $ans =~ ^[Yy]$ ]] && continue; dropbear_update ;;
             10) echo -e "${red}PERINGATAN:${neutral} Pembaruan versi Xray masih ${yellow}eksperimental${neutral}. Pastikan Anda punya backup."; read -p " Lanjutkan update Xray? (y/n): " ans; [[ ! $ans =~ ^[Yy]$ ]] && continue; xray_update ;;
             11)

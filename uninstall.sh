@@ -94,6 +94,9 @@ vpn_services=(
     "dropbear.service"  # Dropbear bukan SSH utama
     "openvpn.service"
     "xray.service"
+    "wg-quick@warp.service"
+    "warp-watchdog.timer"
+    "warp-watchdog.service"
 )
 
 for service in "${vpn_services[@]}"; do
@@ -118,6 +121,9 @@ vpn_service_files=(
     "/etc/systemd/system/limitquota.service"
     "/etc/systemd/system/badvpn.service"
     "/etc/systemd/system/xray@.service.d/10-donot_touch_single_conf.conf"
+    "/etc/systemd/system/warp-watchdog.service"
+    "/etc/systemd/system/warp-watchdog.timer"
+    "/etc/systemd/system/wg-quick@warp.service.d/override.conf"
     "/etc/systemd/system/xray@.service.d"
     "/lib/systemd/system/dropbear.service"
 )
@@ -129,6 +135,12 @@ for file in "${vpn_service_files[@]}"; do
 done
 
 systemctl daemon-reload
+
+# Bersihkan WARP (routing, config, akun) selama binary masih tersedia
+if [ -x /usr/bin/warp ]; then
+    /usr/bin/warp uninstall >/dev/null 2>&1 || true
+    echo -e "  ${green}✓${neutral} Removed WARP config, routing & watchdogs"
+fi
 
 # Remove cron jobs
 show_progress "Menghapus cron jobs VPN..."
@@ -266,6 +278,7 @@ vpn_menu_scripts=(
     "/usr/bin/trialvless"
     "/usr/bin/trialssh"
     "/usr/bin/trialshadowsoks"
+    "/usr/bin/warp"
 )
 
 # Combine VPN binaries

@@ -1300,6 +1300,24 @@ EOF
 systemctl enable fail2ban >/dev/null 2>&1
 systemctl restart fail2ban
 
+# Installer Xray membuat ulang /var/log/xray sebagai xray:xray mode 700 setelah
+# permission awal diatur di atas. Service Xray berjalan sebagai www-data, jadi
+# tanpa perbaikan ini semua instance gagal start dengan "permission denied"
+# saat membuka /var/log/xray/access.log dan client tidak punya koneksi.
+mkdir -p /var/log/xray
+touch /var/log/xray/access.log /var/log/xray/error.log
+chown www-data:www-data /var/log/xray /var/log/xray/access.log /var/log/xray/error.log
+chmod 775 /var/log/xray
+chmod 664 /var/log/xray/access.log /var/log/xray/error.log
+
+# tmpfiles.d memastikan permission /var/log/xray tetap setelah reboot/upgrade Xray.
+if [ -d /etc/tmpfiles.d ]; then
+    tmpfiles_xray=/etc/tmpfiles.d/xray-log.conf
+    grep -q '^d /var/log/xray ' "$tmpfiles_xray" 2>/dev/null || echo 'd /var/log/xray 0775 www-data www-data - -' >"$tmpfiles_xray"
+    grep -q '^f /var/log/xray/access.log ' "$tmpfiles_xray" 2>/dev/null || echo 'f /var/log/xray/access.log 0664 www-data www-data - -' >>"$tmpfiles_xray"
+    grep -q '^f /var/log/xray/error.log ' "$tmpfiles_xray" 2>/dev/null || echo 'f /var/log/xray/error.log 0664 www-data www-data - -' >>"$tmpfiles_xray"
+fi
+
 sudo systemctl daemon-reload
 services=(
     "vmess@config.service"
@@ -1317,12 +1335,16 @@ services=(
     "dropbear.service"
 )
 for service in "${services[@]}"; do
-    sudo systemctl enable $service
-    sudo systemctl start $service
-    sudo systemctl restart $service
+    sudo systemctl enable "$service" >/dev/null 2>&1 || true
+    sudo systemctl restart "$service" >/dev/null 2>&1 || true
     echo -ne "Restarting $service...\r"
     sleep 1
-    echo -ne "Restarting $service...$green Done! $neutral\n"
+    if sudo systemctl is-active --quiet "$service"; then
+        echo -ne "Restarting $service...${green} Done! ${neutral}\n"
+    else
+        echo -e "Restarting $service...${red} FAILED${neutral}"
+        echo -e "${yellow}Detail: journalctl -u $service -n 20 --no-pager${neutral}"
+    fi
 done
 
 sudo systemctl restart netfilter-persistent

@@ -43,7 +43,7 @@ issue_certificate() {
         [[ -z $host ]] || args+=(-d "$host")
     done < "$HOSTS_FILE"
     "$ACME" --set-default-ca --server letsencrypt
-    "$ACME" "${args[@]}" --keylength ec-256
+    "$ACME" "${args[@]}" --keylength ec-384
     "$ACME" --install-cert -d "$base_domain" --ecc \
         --fullchain-file /etc/xray/xray.crt \
         --key-file /etc/xray/xray.key \

@@ -837,31 +837,85 @@ if ! "$xray_bin" version; then
 fi
 echo -e "${green}Xray siap di $xray_bin${neutral}"
 
-if [ ! -d "/root/.acme.sh" ]; then
-    mkdir /root/.acme.sh
-fi
+mkdir -p /root/.acme.sh /etc/xray /etc/haproxy
 
 systemctl daemon-reload
-systemctl stop haproxy
-systemctl stop nginx
+systemctl stop haproxy || true
+systemctl stop nginx || true
 
-if [ ! -f "/root/.acme.sh/acme.sh" ]; then
-    curl https://acme-install.netlify.app/acme.sh -o /root/.acme.sh/acme.sh
-    chmod +x /root/.acme.sh/acme.sh
+acme_sh=/root/.acme.sh/acme.sh
+# Unduh ulang bila acme.sh belum ada/kosong/rusak (mis. unduhan terpotong saat sesi screen terputus)
+if [ ! -s "$acme_sh" ] || ! bash -n "$acme_sh" 2>/dev/null; then
+    if ! curl -fsSL https://acme-install.netlify.app/acme.sh -o "$acme_sh"; then
+        echo -e "${red}Gagal mengunduh acme.sh. Periksa koneksi internet, lalu jalankan ulang ./setup.sh${neutral}"
+        exit 1
+    fi
+    chmod +x "$acme_sh"
 fi
 
-domain=$(cat /etc/xray/domain)
-/root/.acme.sh/acme.sh --upgrade --auto-upgrade
-/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-/root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-256 || {
-    echo -e "${red}Gagal menerbitkan sertifikat untuk $domain${neutral}"
-    exit 1
+domain=$(tr -d '\r' </etc/xray/domain)
+
+# Sertifikat di /etc/xray yang masih berlaku untuk $domain dipakai ulang,
+# agar rerun tidak menerbitkan sertifikat baru setiap kali dan kena rate limit Let's Encrypt.
+cert_valid_for_domain() {
+    [ -s /etc/xray/xray.crt ] && [ -s /etc/xray/xray.key ] || return 1
+    openssl x509 -in /etc/xray/xray.crt -noout -checkend 86400 >/dev/null 2>&1 || return 1
+    openssl x509 -in /etc/xray/xray.crt -noout -text 2>/dev/null | grep -A1 'Subject Alternative Name' | grep -Fq "$domain"
 }
-install -m 600 /dev/null /etc/xray/hostnames
-cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/yha.pem
-/root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
-    --fullchain-file /etc/xray/xray.crt --key-file /etc/xray/xray.key \
-    --reloadcmd 'cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/yha.pem && chown www-data:www-data /etc/xray/xray.crt /etc/xray/xray.key && chmod 640 /etc/xray/xray.key && systemctl reload haproxy && systemctl reload nginx'
+
+# Lepaskan port 80 dari sisa proses standalone acme.sh pada run sebelumnya yang terputus.
+bebaskan_port_80_acme() {
+    local pid cmd
+    for pid in $(ss -ltnp 2>/dev/null | grep ':80 ' | grep -oP 'pid=\K[0-9]+' | sort -u); do
+        cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
+        case "$cmd" in
+            *acme*|*socat*) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
+}
+bebaskan_port_80_acme
+
+"$acme_sh" --upgrade --auto-upgrade || true
+"$acme_sh" --set-default-ca --server letsencrypt
+
+cert_ready=""
+if cert_valid_for_domain && [ -d "/root/.acme.sh/${domain}_ecc" ]; then
+    echo -e "${green}Sertifikat untuk $domain masih valid, penerbitan dilewati${neutral}"
+    cert_ready=1
+elif "$acme_sh" --issue -d "$domain" --standalone -k ec-384; then
+    cert_ready=1
+else
+    echo -e "${yellow}Penerbitan sertifikat gagal, mencoba lagi dengan --force...${neutral}"
+    bebaskan_port_80_acme
+    if "$acme_sh" --issue -d "$domain" --standalone -k ec-384 --force; then
+        cert_ready=1
+    elif cert_valid_for_domain; then
+        echo -e "${yellow}Tetap memakai sertifikat lama untuk $domain yang masih valid${neutral}"
+        cert_ready=1
+    fi
+fi
+
+if [ -z "$cert_ready" ]; then
+    echo -e "${red}Gagal menerbitkan sertifikat untuk $domain${neutral}"
+    echo -e "${yellow}Periksa DNS domain mengarah ke IP VPS dan port 80 bebas, lalu jalankan ulang ./setup.sh${neutral}"
+    exit 1
+fi
+
+# Jangan kosongkan daftar hostname wildcard pada rerun.
+[ -f /etc/xray/hostnames ] || install -m 600 /dev/null /etc/xray/hostnames
+
+if [ -d "/root/.acme.sh/${domain}_ecc" ]; then
+    "$acme_sh" --install-cert -d "$domain" --ecc \
+        --fullchain-file /etc/xray/xray.crt --key-file /etc/xray/xray.key \
+        --reloadcmd 'cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/yha.pem && chown www-data:www-data /etc/xray/xray.crt /etc/xray/xray.key && chmod 640 /etc/xray/xray.key && systemctl reload haproxy && systemctl reload nginx' || true
+fi
+
+if cert_valid_for_domain; then
+    cat /etc/xray/xray.crt /etc/xray/xray.key >/etc/haproxy/yha.pem
+else
+    echo -e "${red}Gagal memasang sertifikat untuk $domain${neutral}"
+    exit 1
+fi
 
 mkdir -p /usr/lib/openvpn/ || echo -e "${red}Failed to create directory /usr/lib/openvpn/${neutral}"
 if [ -d "/etc/openvpn/" ]; then

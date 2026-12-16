@@ -1,5 +1,7 @@
 #!/bin/bash
 # SC-VPN WARP (Cloudflare) - memakai klien resmi Cloudflare (warp-cli).
+# Repository resmi: https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/
+# (APT: pkg.cloudflareclient.com, paket cloudflare-mesh, fallback cloudflare-warp).
 # SELURUH trafik keluar server (server sendiri + client VPN) keluar lewat WARP.
 # Hanya balasan untuk koneksi yang MASUK (SSH, Xray, OpenVPN, panel) yang tetap
 # lewat IP VPS, karena kalau tidak, layanan tidak bisa diakses dari luar.
@@ -196,13 +198,31 @@ direct_ip() {
 # ---------- Aturan routing & firewall ----------
 # Balasan (OUTPUT, arah REPLY) tidak boleh masuk tunnel, kalau tidak paket balik
 # untuk SSH/Xray/OpenVPN akan keluar dari IP Cloudflare dan koneksi mati.
+#
+# Penanda memakai DUA jalur supaya tidak gagal diam-diam di kernel yang tidak
+# mendukung salah satunya:
+#   1) --ctdir REPLY  : paket balasan dari koneksi yang sudah ada
+#   2) --state RELATED,ESTABLISHED : koneksi mapan (fallback bila ctdir gagal)
+# Keduanya diberi mark yang sama dengan mark bypass milik daemon (0x100cf),
+# lalu ip rule pref 10 mengembalikannya ke tabel main (keluar via IP VPS).
+STATE_MARK_RULE="-m state --state RELATED,ESTABLISHED"
+CTDIR_MARK_RULE="-m conntrack --ctdir REPLY"
+
+reply_mark_present() {
+    iptables -t mangle -S OUTPUT 2>/dev/null | grep -q "$REPLY_MARK"
+}
+
 apply_reply_routing() {
     local iface net
     iface=$(warp_iface)
 
     if have iptables; then
-        iptables -t mangle -C OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-            iptables -t mangle -A OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
+        iptables -t mangle -C OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
+            iptables -t mangle -A OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
+        if ! reply_mark_present; then
+            iptables -t mangle -C OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
+                iptables -t mangle -A OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
+        fi
     fi
     ip -4 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || \
         ip -4 rule add pref "$REPLY_PREF" fwmark "$REPLY_MARK" lookup main 2>/dev/null || true
@@ -215,8 +235,11 @@ apply_reply_routing() {
 
     # IPv6 hanya bila server memang punya default IPv6.
     if have ip6tables && ip -6 route show default 2>/dev/null | grep -q .; then
-        ip6tables -t mangle -C OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
-            ip6tables -t mangle -A OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
+        ip6tables -t mangle -C OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
+            ip6tables -t mangle -A OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true
+        ip6tables -t mangle -S OUTPUT 2>/dev/null | grep -q "$REPLY_MARK" || \
+            { ip6tables -t mangle -C OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || \
+              ip6tables -t mangle -A OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null || true; }
         ip -6 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || \
             ip -6 rule add pref "$REPLY_PREF" fwmark "$REPLY_MARK" lookup main 2>/dev/null || true
     fi
@@ -238,7 +261,8 @@ remove_reply_routing() {
     local iface net
     iface=$(warp_iface)
     if have iptables; then
-        while iptables -t mangle -D OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
+        while iptables -t mangle -D OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
+        while iptables -t mangle -D OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
         while iptables -t nat -D POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null; do :; done
         while iptables -t mangle -D FORWARD -o "$iface" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
     fi
@@ -247,7 +271,8 @@ remove_reply_routing() {
         while ip -4 rule del pref "$LOCAL_PREF" to "$net" 2>/dev/null; do :; done
     done
     if have ip6tables; then
-        while ip6tables -t mangle -D OUTPUT -m conntrack --ctdir REPLY -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
+        while ip6tables -t mangle -D OUTPUT $CTDIR_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
+        while ip6tables -t mangle -D OUTPUT $STATE_MARK_RULE -j MARK --set-xmark "$REPLY_MARK/0xffffffff" 2>/dev/null; do :; done
     fi
     while ip -6 rule del pref "$REPLY_PREF" 2>/dev/null; do :; done
 }
@@ -295,7 +320,50 @@ nft_stale_cleanup() {
     nft delete table inet cloudflare-warp 2>/dev/null || true
 }
 
+# Teardown paksa: dipakai off/deadman/gagal-on. Jangan percaya status daemon;
+# putus tunnel, matikan daemon bila masih nyangkut, hapus tabel nft apa pun.
+force_teardown() {
+    disconnect_tunnel
+    if is_connected; then
+        systemctl stop "$SVC_UNIT" >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    remove_nft_holes
+    if have nft && nft list table inet cloudflare-warp >/dev/null 2>&1; then
+        nft delete table inet cloudflare-warp 2>/dev/null || true
+    fi
+    remove_reply_routing
+    restore_dns
+}
+
+# Verifikasi jalur balik SEBELUM WARP dinyatakan sehat. Probe keluar saja tidak
+# cukup: tunnel bisa mengalirkan data keluar sementara balasan SSH mati.
+# Gagal di sini = abort total di cmd_on/reconnect/guard, tunnel diputus.
+verify_inbound() {
+    have iptables || return 1
+    reply_mark_present || return 1
+    ip -4 rule show 2>/dev/null | grep -q "fwmark $REPLY_MARK lookup main" || return 1
+
+    local def route
+    def=$(default_iface)
+    [ -n "$def" ] || return 1
+    route=$(ip -4 route get 8.8.8.8 mark "$REPLY_MARK" 2>/dev/null) || return 1
+    case "$route" in
+        *dev\ "$def"*) : ;;
+        *) return 1 ;;
+    esac
+
+    if have nft && nft list table inet cloudflare-warp >/dev/null 2>&1; then
+        nft list chain inet cloudflare-warp input 2>/dev/null | grep -q 'scvpn-inbound' || return 1
+        nft list chain inet cloudflare-warp output 2>/dev/null | grep -q 'scvpn-reply' || return 1
+    fi
+    return 0
+}
+
 # ---------- Instalasi ----------
+# Mengikuti halaman resmi Cloudflare:
+# https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/
+# APT: ambil pubkey.gpg -> keyring signed-by -> cloudflare-client.list -> apt install cloudflare-mesh (headless).
 install_pkg() {
     have apt-get || { echo -e "${red}Sistem ini bukan Debian/Ubuntu (apt-get tidak ada).${neutral}"; return 1; }
 
@@ -487,10 +555,7 @@ cmd_deadman() {
     is_confirmed && exit 0
     is_enabled || exit 0
     log "deadman: WARP tidak dikonfirmasi ${DEADMAN_TIMEOUT}s -> dimatikan agar server tidak terkunci"
-    disconnect_tunnel
-    remove_reply_routing
-    remove_nft_holes
-    nft_stale_cleanup
+    force_teardown
     disable_guard
     mark_disabled
 }
@@ -606,14 +671,10 @@ cmd_on() {
     echo -e "${yellow}Menyambung ke Cloudflare WARP (MASQUE)...${neutral}"
     if ! connect_tunnel; then
         log "gagal connect"
-        disconnect_tunnel
-        remove_nft_holes
-        nft_stale_cleanup
-        remove_reply_routing
+        force_teardown
         disable_guard
         mark_disabled
         cancel_deadman
-        restore_dns
         echo -e "${red}✗ Gagal terhubung ke WARP.${neutral}"
         echo -e "${yellow}  Tidak ada perubahan: seluruh trafik tetap lewat IP VPS.${neutral}"
         echo -e "${gray}  Detail: journalctl -u warp-svc -n 30${neutral}"
@@ -627,16 +688,24 @@ cmd_on() {
     st=$(probe_state)
     if [ "$st" != "on" ]; then
         log "tunnel tersambung tetapi probe=$st -> dibatalkan"
-        disconnect_tunnel
-        remove_reply_routing
-        remove_nft_holes
+        force_teardown
         disable_guard
         mark_disabled
         cancel_deadman
-        restore_dns
         echo -e "${red}✗ Tunnel WARP tidak mengalirkan data (probe: $st).${neutral}"
         echo -e "${yellow}  WARP dimatikan; seluruh trafik kembali lewat IP VPS.${neutral}"
         echo -e "${gray}  Coba protokol lain: warp proto wireguard${neutral}"
+        return 1
+    fi
+
+    if ! verify_inbound; then
+        log "verifikasi jalur balik gagal -> dibatalkan (SSH tidak aman)"
+        force_teardown
+        disable_guard
+        mark_disabled
+        cancel_deadman
+        echo -e "${red}✗ Jalur balik SSH/gagal diverifikasi. WARP dibatalkan.${neutral}"
+        echo -e "${yellow}  Seluruh trafik tetap lewat IP VPS. Kirim output 'warp doctor' ke admin.${neutral}"
         return 1
     fi
 
@@ -665,6 +734,16 @@ cmd_confirm() {
         echo -e "${red}WARP sedang nonaktif.${neutral}"
         return 1
     fi
+    if ! is_connected; then
+        echo -e "${red}Tunnel belum tersambung; konfirmasi ditolak.${neutral}"
+        return 1
+    fi
+    apply_reply_routing
+    apply_nft_holes || true
+    if ! verify_inbound; then
+        echo -e "${red}Jalur balik SSH belum aman; konfirmasi ditolak. Jalankan: warp doctor${neutral}"
+        return 1
+    fi
     mkdir -p "$STATE_DIR"
     date +%s >"$CONFIRMED_FILE"
     cancel_deadman
@@ -676,12 +755,8 @@ cmd_off() {
     require_root
     mark_disabled
     cancel_deadman
-    disconnect_tunnel
-    remove_nft_holes
-    nft_stale_cleanup
-    remove_reply_routing
+    force_teardown
     disable_guard
-    restore_dns
     log "dimatikan manual"
     echo -e "${green}✓ WARP NONAKTIF. Seluruh trafik kembali lewat IP VPS.${neutral}"
     return 0
@@ -703,11 +778,12 @@ cmd_reconnect() {
     apply_reply_routing
 
     if connect_tunnel; then
+        apply_reply_routing
         apply_nft_holes || true
         local ps
         ps=$(probe_state)
         echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
-        if [ "$ps" = "on" ]; then
+        if [ "$ps" = "on" ] && verify_inbound; then
             date +%s >"$UP_FILE"
             enable_guard
             log "reconnect ok"
@@ -717,11 +793,7 @@ cmd_reconnect() {
     fi
 
     log "reconnect gagal"
-    disconnect_tunnel
-    remove_nft_holes
-    nft_stale_cleanup
-    remove_reply_routing
-    restore_dns
+    force_teardown
     record_failure
     enable_guard
     echo -e "${red}✗ Gagal menyambung ulang; seluruh trafik sementara lewat IP VPS.${neutral}"
@@ -765,7 +837,7 @@ cmd_guard() {
         ps=$(probe_state)
         echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
 
-        if [ "$ps" = "on" ]; then
+        if [ "$ps" = "on" ] && verify_inbound; then
             rm -f "$STRIKE_FILE"
             [ -f "$UP_FILE" ] || date +%s >"$UP_FILE"
             if [ -f "$BACKOFF_FILE" ]; then
@@ -791,11 +863,7 @@ cmd_guard() {
 
         log "tunnel tidak sehat -> fail-open (seluruh trafik kembali ke IP VPS)"
         rm -f "$STRIKE_FILE"
-        disconnect_tunnel
-        remove_nft_holes
-        nft_stale_cleanup
-        remove_reply_routing
-        restore_dns
+        force_teardown
         record_failure
         exit 0
     fi
@@ -814,16 +882,12 @@ cmd_guard() {
         local ps
         ps=$(probe_state)
         echo "$ps" >"$HEALTH_FILE" 2>/dev/null || true
-        if [ "$ps" = "on" ]; then
+        if [ "$ps" = "on" ] && verify_inbound; then
             date +%s >"$UP_FILE"
             log "tunnel tersambung kembali"
             exit 0
         fi
-        disconnect_tunnel
-        remove_nft_holes
-        nft_stale_cleanup
-        remove_reply_routing
-        restore_dns
+        force_teardown
     fi
     record_failure
     exit 0
@@ -949,6 +1013,7 @@ cmd_doctor() {
     echo "lubang inbound   : $(nft list chain inet cloudflare-warp input 2>/dev/null | grep -c scvpn-inbound)"
     echo "lubang balasan   : $(nft list chain inet cloudflare-warp output 2>/dev/null | grep -c scvpn-reply)"
     echo "mark balasan     : $(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c "$REPLY_MARK")"
+    echo "verifikasi balik : $(is_connected && verify_inbound && echo OK || echo GAGAL)"
     echo "konfirmasi       : $(is_confirmed && echo sudah || echo belum)"
     echo "deadman          : $(deadman_pending && echo menunggu || echo tidak)"
     echo "rp_filter all    : $(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo -)"

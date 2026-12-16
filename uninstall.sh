@@ -97,6 +97,11 @@ vpn_services=(
     "wg-quick@warp.service"
     "warp-watchdog.timer"
     "warp-watchdog.service"
+    "warp-guard.timer"
+    "warp-guard.service"
+    "warp-svc.service"
+    "scvpn-warp-deadman.timer"
+    "scvpn-warp-deadman.service"
 )
 
 for service in "${vpn_services[@]}"; do
@@ -123,6 +128,9 @@ vpn_service_files=(
     "/etc/systemd/system/xray@.service.d/10-donot_touch_single_conf.conf"
     "/etc/systemd/system/warp-watchdog.service"
     "/etc/systemd/system/warp-watchdog.timer"
+    "/etc/systemd/system/warp-guard.service"
+    "/etc/systemd/system/warp-guard.timer"
+    "/etc/sc-vpn-warp"
     "/etc/systemd/system/wg-quick@warp.service.d/override.conf"
     "/etc/systemd/system/xray@.service.d"
     "/lib/systemd/system/dropbear.service"

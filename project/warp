@@ -104,6 +104,7 @@ STRIKE_FILE="/run/sc-vpn-warp.strikes"
 RX_STATE="/run/sc-vpn-warp.rx"
 BACKOFF_FILE="/run/sc-vpn-warp.backoff"
 GRACE_FILE="/run/sc-vpn-warp.grace"
+UP_FILE="/run/sc-vpn-warp.up"
 WARP_LOG="/var/log/sc-vpn-warp.log"
 
 # Subnet client OpenVPN (lihat setup.sh: server 10.8.0.0 & 20.8.0.0)
@@ -426,7 +427,7 @@ route_down() {
         rm -f "$RPF_STATE"
     fi
 
-    rm -f "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE"
+    rm -f "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$UP_FILE"
     return 0
 }
 
@@ -493,20 +494,33 @@ wg_rx_bytes() {
     echo "$rx"
 }
 
-# Sehat = ada trafik masuk (balasan keepalive) atau probe ke 1.1.1.1 sukses.
-# Cek rx murah dan cepat, sehingga tunnel mati terdeteksi dalam hitungan detik.
+# Sehat = probe ke 1.1.1.1 sukses, atau ada trafik masuk yang benar-benar data.
+# PENTING: keepalive WireGuard hanya ~32-100 byte. Kalau pertumbuhan rx sekecil
+# itu dianggap sehat, tunnel yang hanya membalas keepalive (data plane mati)
+# akan terus dianggap hidup dan client tetap diarahkan ke tunnel yang blackhole.
+MIN_RX_GROWTH=1024
 tunnel_healthy() {
     tunnel_running || return 1
-    local rx prev growth=0
+    local rx prev delta=0
     rx=$(wg_rx_bytes)
     prev=$(cat "$RX_STATE" 2>/dev/null || echo 0)
     [[ "$prev" =~ ^[0-9]+$ ]] || prev=0
-    [ "$rx" -gt "$prev" ] && growth=1
+    [ "$rx" -gt "$prev" ] && delta=$((rx - prev))
     printf '%s\n' "$rx" >"$RX_STATE" 2>/dev/null || true
-    [ "$growth" = 1 ] && return 0
+    [ "$delta" -ge "$MIN_RX_GROWTH" ] && return 0
     local out
     out=$(curl -4 -fsS --connect-timeout 2 --max-time 4 https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || out=""
     printf '%s\n' "$out" | grep -q '^warp=on'
+}
+
+# Tunnel satu arah: Cloudflare menerima trafik kita tetapi tidak membalas
+# (handshake tetap jalan karena hanya beberapa paket kecil).
+tunnel_oneway() {
+    local rx tx
+    read -r rx tx < <(wg show "$WARP_IFACE" transfer 2>/dev/null | awk 'NR==1{print $2+0, $3+0}')
+    [[ "${rx:-}" =~ ^[0-9]+$ && "${tx:-}" =~ ^[0-9]+$ ]] || return 1
+    [ "$tx" -gt 1048576 ] || return 1
+    [ "$rx" -lt $((tx / 1000)) ]
 }
 
 wait_for_handshake() {
@@ -536,10 +550,27 @@ record_bringup_failure() {
         1) delay=30 ;;
         2) delay=60 ;;
         3) delay=180 ;;
-        *) delay=600 ;;
+        4) delay=600 ;;
+        *) delay=21600 ;;
     esac
     printf '%s %s\n' "$(( $(date +%s) + delay ))" "$n" >"$BACKOFF_FILE"
-    warp_log "percobaan berikutnya ditunda ${delay}s (kegagalan ke-${n})"
+    if [ "$delay" -ge 21600 ]; then
+        warp_log "sudah ${n}x gagal; berhenti mencoba 6 jam (cek: warp doctor / warp reconnect)"
+    else
+        warp_log "percobaan berikutnya ditunda ${delay}s (kegagalan ke-${n})"
+    fi
+}
+
+# Tunnel WARP di VPS ini bisa "naik" lalu mati beberapa detik kemudian.
+# Soak menjaga routing client tetap belum dipasang sampai tunnel terbukti stabil.
+soak_tunnel() {
+    local i
+    for ((i = 1; i <= 3; i++)); do
+        sleep 15
+        tunnel_running || return 1
+        probe_warp 1 || return 1
+    done
+    return 0
 }
 
 try_bring_up() {
@@ -560,17 +591,20 @@ try_bring_up() {
         systemctl reset-failed wg-quick@warp >/dev/null 2>&1 || true
         systemctl stop wg-quick@warp >/dev/null 2>&1 || true
         if systemctl start wg-quick@warp >/dev/null 2>&1 && wait_for_handshake; then
-            if probe_warp 2; then
+            # Soak dulu: tunnel harus lolos probe ~45 detik sebelum trafik client
+            # diarahkan ke WARP (PROBE_FLAG masih aktif, routing client belum dipasang).
+            if probe_warp 2 && soak_tunnel; then
                 echo "$ep" >"$ENDPOINT_FILE"
-                rm -f "$PROBE_FLAG" "$STRIKE_FILE" "$BACKOFF_FILE"
+                rm -f "$PROBE_FLAG" "$STRIKE_FILE"
                 date +%s >"$GRACE_FILE"
+                date +%s >"$UP_FILE"
                 if route_up; then
                     echo -e "${green}✓ Terhubung via WARP endpoint ${ep}${neutral}"
                     return 0
                 fi
                 warp_log "route-up gagal untuk $ep"
             else
-                warp_log "probe gagal untuk $ep"
+                warp_log "probe/soak gagal untuk $ep"
             fi
         else
             warp_log "handshake gagal untuk $ep"
@@ -841,7 +875,7 @@ cmd_on() {
 
 cmd_off() {
     require_root
-    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE"
+    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
     disable_watchdog
     systemctl stop wg-quick@warp >/dev/null 2>&1 || true
     systemctl disable wg-quick@warp >/dev/null 2>&1 || true
@@ -912,6 +946,17 @@ cmd_watchdog() {
 
     if tunnel_healthy; then
         rm -f "$STRIKE_FILE"
+        # Riwayat backoff baru dihapus setelah tunnel terbukti stabil 15 menit.
+        # Kalau dihapus setiap kali connect, tunnel yang selalu mati ~1 menit
+        # akan terus dicoba ulang tiap 30 detik dan client putus berulang.
+        if [ -f "$BACKOFF_FILE" ]; then
+            local up_age
+            up_age=$(( $(date +%s) - $(cat "$UP_FILE" 2>/dev/null || echo 0) ))
+            if [ "$up_age" -ge 900 ]; then
+                rm -f "$BACKOFF_FILE"
+                warp_log "tunnel stabil 15 menit; riwayat backoff dihapus"
+            fi
+        fi
         if ! routing_installed; then
             warp_log "routing hilang -> pasang ulang"
             route_up || route_down
@@ -1006,6 +1051,9 @@ cmd_status() {
         else
             echo -e "  Tunnel        : ${red}TIDAK SEHAT (fail-open -> trafik langsung ke IP VPS)${neutral}"
             echo -e "  Handshake     : ${hs}"
+            if tunnel_oneway; then
+                echo -e "  Peringatan    : ${red}tunnel satu arah - data dikirim tapi tidak dibalas Cloudflare${neutral}"
+            fi
         fi
     else
         echo -e "  Tunnel        : ${gray}tidak aktif${neutral}"
@@ -1074,6 +1122,7 @@ cmd_doctor() {
     echo "endpoint         : $(get_endpoint)"
     echo "handshake        : $(handshake_info)"
     echo "rx / tx          : $(wg show "$WARP_IFACE" transfer 2>/dev/null | awk 'NR==1{print $2" / "$3}')"
+    echo "tunnel satu arah : $(tunnel_oneway && echo YA || echo tidak)"
     echo "routing client   : $(routing_installed && echo aktif || echo tidak)"
     echo "cgroup support   : $(cgroup_supported && echo yes || echo no)"
     echo "nft scvpn_warp   : $(nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && echo ada || echo tidak)"
@@ -1107,7 +1156,7 @@ cmd_reset() {
     require_root
     local iface net
     echo -e "${yellow}Membersihkan semua rule/routing WARP...${neutral}"
-    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE"
+    rm -f "$ENABLED_FLAG" "$PROBE_FLAG" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
     disable_watchdog
     systemctl stop wg-quick@warp >/dev/null 2>&1 || true
     systemctl disable wg-quick@warp >/dev/null 2>&1 || true
@@ -1142,7 +1191,7 @@ cmd_uninstall() {
     systemctl daemon-reload >/dev/null 2>&1 || true
 
     # Hapus rule OUTPUT & state yang mungkin masih tersisa
-    rm -f "$CG_SIG_FILE" "$RPF_STATE" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE"
+    rm -f "$CG_SIG_FILE" "$RPF_STATE" "$STRIKE_FILE" "$RX_STATE" "$GRACE_FILE" "$BACKOFF_FILE" "$UP_FILE"
 
     rm -f "$WG_CONF" "$WG_PROFILE" "$WG_ACCOUNT" "$ENDPOINT_FILE" "$ENABLED_FLAG" "$PROBE_FLAG"
     rm -f "$WGCF"

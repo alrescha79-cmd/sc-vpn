@@ -1297,6 +1297,15 @@ wget https://raw.githubusercontent.com/alrescha79-cmd/sc-vpn/refs/heads/main/pac
 cd 
 rm -rf package-gohide.sh
 
+# Install Cloudflare WARP (opsional, default NONAKTIF) - aktifkan via menu Fitur -> WARP
+if [ ! -x /usr/bin/warp ]; then
+    wget -q -O /usr/bin/warp "https://raw.githubusercontent.com/alrescha79-cmd/sc-vpn/refs/heads/main/project/warp" && chmod +x /usr/bin/warp
+fi
+if [ -x /usr/bin/warp ]; then
+    echo -e "${yellow}Memasang komponen Cloudflare WARP (default nonaktif)...${neutral}"
+    /usr/bin/warp install || echo -e "${yellow}Instalasi WARP gagal/dilewati (opsional). Anda dapat mengulang dengan perintah: warp install${neutral}"
+fi
+
 
 
 clear
